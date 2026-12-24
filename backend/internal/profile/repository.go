@@ -29,7 +29,7 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 
 func (r *PostgresRepository) FindByID(ctx context.Context, id string) (auth.User, error) {
 	const query = `
-		SELECT id, first_name, last_name, email, username, password_hash, created_at, updated_at
+		SELECT id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
 		FROM users
 		WHERE id = $1
 	`
@@ -41,6 +41,7 @@ func (r *PostgresRepository) FindByID(ctx context.Context, id string) (auth.User
 		&user.LastName,
 		&user.Email,
 		&user.Username,
+		&user.Role,
 		&user.PasswordHash,
 		&user.CreatedAt,
 		&user.UpdatedAt,
@@ -63,7 +64,7 @@ func (r *PostgresRepository) UpdateUser(ctx context.Context, id string, req Upda
 			username = $4,
 			updated_at = NOW()
 		WHERE id = $5
-		RETURNING id, first_name, last_name, email, username, password_hash, created_at, updated_at
+		RETURNING id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
 	`
 
 	var updated auth.User
@@ -81,6 +82,7 @@ func (r *PostgresRepository) UpdateUser(ctx context.Context, id string, req Upda
 		&updated.LastName,
 		&updated.Email,
 		&updated.Username,
+		&updated.Role,
 		&updated.PasswordHash,
 		&updated.CreatedAt,
 		&updated.UpdatedAt,

@@ -32,10 +32,15 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 }
 
 func (r *PostgresRepository) CreateUser(ctx context.Context, user User) (User, error) {
+	role := user.Role
+	if !IsValidAccountRole(role) {
+		role = RoleUser
+	}
+
 	const query = `
-		INSERT INTO users (first_name, last_name, email, username, password_hash)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, first_name, last_name, email, username, password_hash, created_at, updated_at
+		INSERT INTO users (first_name, last_name, email, username, role, password_hash)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
 	`
 
 	var created User
@@ -46,6 +51,7 @@ func (r *PostgresRepository) CreateUser(ctx context.Context, user User) (User, e
 		user.LastName,
 		user.Email,
 		user.Username,
+		string(role),
 		user.PasswordHash,
 	).Scan(
 		&created.ID,
@@ -53,6 +59,7 @@ func (r *PostgresRepository) CreateUser(ctx context.Context, user User) (User, e
 		&created.LastName,
 		&created.Email,
 		&created.Username,
+		&created.Role,
 		&created.PasswordHash,
 		&created.CreatedAt,
 		&created.UpdatedAt,
@@ -75,7 +82,7 @@ func (r *PostgresRepository) CreateUser(ctx context.Context, user User) (User, e
 
 func (r *PostgresRepository) FindByEmail(ctx context.Context, email string) (User, error) {
 	const query = `
-		SELECT id, first_name, last_name, email, username, password_hash, created_at, updated_at
+		SELECT id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
 		FROM users
 		WHERE email = $1
 	`
@@ -84,7 +91,7 @@ func (r *PostgresRepository) FindByEmail(ctx context.Context, email string) (Use
 
 func (r *PostgresRepository) FindByUsername(ctx context.Context, username string) (User, error) {
 	const query = `
-		SELECT id, first_name, last_name, email, username, password_hash, created_at, updated_at
+		SELECT id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
 		FROM users
 		WHERE username = $1
 	`
@@ -93,7 +100,7 @@ func (r *PostgresRepository) FindByUsername(ctx context.Context, username string
 
 func (r *PostgresRepository) FindByID(ctx context.Context, id string) (User, error) {
 	const query = `
-		SELECT id, first_name, last_name, email, username, password_hash, created_at, updated_at
+		SELECT id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
 		FROM users
 		WHERE id = $1
 	`
@@ -108,6 +115,7 @@ func (r *PostgresRepository) findOne(ctx context.Context, query, arg string) (Us
 		&user.LastName,
 		&user.Email,
 		&user.Username,
+		&user.Role,
 		&user.PasswordHash,
 		&user.CreatedAt,
 		&user.UpdatedAt,

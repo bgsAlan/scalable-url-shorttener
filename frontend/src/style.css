@@ -28,6 +28,10 @@
         @apply w-full max-w-xl rounded-2xl border border-slate-200 bg-surface p-6 shadow-sm sm:p-8;
     }
 
+    .access-card {
+        @apply w-full max-w-4xl rounded-2xl border border-slate-200 bg-surface p-6 shadow-sm sm:p-8;
+    }
+
     .auth-title {
         @apply text-2xl font-semibold tracking-tight text-slate-900;
     }
@@ -42,7 +46,7 @@
     }
 
     .profile-tab-group {
-        @apply mb-6 grid grid-cols-3 rounded-xl bg-slate-100 p-1;
+        @apply mb-6 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 sm:grid-cols-4;
     }
 
     .tab-btn {

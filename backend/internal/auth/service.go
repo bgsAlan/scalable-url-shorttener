@@ -34,10 +34,11 @@ func (e *ValidationError) Error() string {
 }
 
 type Service struct {
-	repo       Repository
-	tokens     *TokenManager
-	bcryptCost int
-	dummyHash  string
+	repo                 Repository
+	tokens               *TokenManager
+	bcryptCost           int
+	dummyHash            string
+	bootstrapAdminEmails map[string]struct{}
 }
 
 func NewService(repo Repository, tokens *TokenManager) (*Service, error) {
@@ -50,11 +51,31 @@ func NewServiceWithCost(repo Repository, tokens *TokenManager, bcryptCost int) (
 		return nil, err
 	}
 	return &Service{
-		repo:       repo,
-		tokens:     tokens,
-		bcryptCost: bcryptCost,
-		dummyHash:  dummyHash,
+		repo:                 repo,
+		tokens:               tokens,
+		bcryptCost:           bcryptCost,
+		dummyHash:            dummyHash,
+		bootstrapAdminEmails: make(map[string]struct{}),
 	}, nil
+}
+
+// SetBootstrapAdminEmails configures server-trusted emails that receive administrator access on registration.
+func (s *Service) SetBootstrapAdminEmails(emails []string) {
+	m := make(map[string]struct{}, len(emails))
+	for _, email := range emails {
+		normalized := strings.ToLower(strings.TrimSpace(email))
+		if normalized != "" {
+			m[normalized] = struct{}{}
+		}
+	}
+	s.bootstrapAdminEmails = m
+}
+
+func (s *Service) resolveInitialRole(email string) Role {
+	if _, ok := s.bootstrapAdminEmails[strings.ToLower(strings.TrimSpace(email))]; ok {
+		return RoleAdmin
+	}
+	return RoleUser
 }
 
 func (s *Service) Register(ctx context.Context, req RegisterRequest) (AuthResponse, error) {
@@ -74,6 +95,7 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (AuthRespon
 		LastName:     normalized.LastName,
 		Email:        normalized.Email,
 		Username:     normalized.Username,
+		Role:         s.resolveInitialRole(normalized.Email),
 		PasswordHash: hash,
 	})
 

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"scalable-url-shortener/backend/internal/access"
 	"scalable-url-shortener/backend/internal/auth"
 	"scalable-url-shortener/backend/internal/config"
 	"scalable-url-shortener/backend/internal/database"
@@ -57,6 +58,9 @@ func main() {
 		logger.Error("failed to initialize auth service", "error", err)
 		os.Exit(1)
 	}
+	if len(cfg.AdminEmails) > 0 {
+		authService.SetBootstrapAdminEmails(cfg.AdminEmails)
+	}
 	cookieMaxAge := int(cfg.JWTExpiresIn.Seconds())
 	authHandler := auth.NewHandler(
 		authService,
@@ -76,7 +80,23 @@ func main() {
 		cookieMaxAge,
 	)
 
+	accessRepo := access.NewPostgresRepository(pool)
+	if len(cfg.AdminEmails) > 0 {
+		promoted, err := accessRepo.PromoteEmailsToAdmin(ctx, cfg.AdminEmails)
+		if err != nil {
+			logger.Error("failed to promote bootstrap admins", "error", err)
+			os.Exit(1)
+		}
+		if promoted > 0 {
+			logger.Info("promoted bootstrap administrators", "count", promoted)
+		}
+	}
+	accessService := access.NewService(accessRepo)
+	accessHandler := access.NewHandler(accessService, logger)
+
 	requireAuth := auth.RequireAuth(tokenManager, cfg.CookieName)
+	optionalAuth := auth.OptionalAuth(tokenManager, cfg.CookieName, accessService.ResolveRole)
+	requireAdmin := auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleAdmin)
 
 	//membuka serve
 	mux := http.NewServeMux()
@@ -115,6 +135,23 @@ func main() {
 	mux.Handle(
 		"DELETE /api/profile",
 		requireAuth(http.HandlerFunc(profileHandler.DeleteAccount)),
+	)
+
+	mux.Handle(
+		"GET /api/access/me",
+		optionalAuth(http.HandlerFunc(accessHandler.Overview)),
+	)
+	mux.Handle(
+		"GET /api/admin/users",
+		requireAdmin(http.HandlerFunc(accessHandler.ListUsers)),
+	)
+	mux.Handle(
+		"PUT /api/admin/users/{id}/role",
+		requireAdmin(http.HandlerFunc(accessHandler.UpdateUserRole)),
+	)
+	mux.Handle(
+		"DELETE /api/admin/users/{id}",
+		requireAdmin(http.HandlerFunc(accessHandler.DeleteUser)),
 	)
 
 	handler := httpx.Recover(logger)(

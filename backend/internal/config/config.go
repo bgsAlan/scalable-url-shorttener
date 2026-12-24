@@ -20,6 +20,7 @@ type Config struct {
 	CookieName         string
 	CookieSecure       bool
 	CORSAllowedOrigins []string
+	AdminEmails        []string
 	ReadTimeout        time.Duration
 	WriteTimeout       time.Duration
 	IdleTimeout        time.Duration
@@ -52,6 +53,7 @@ func Load() (Config, error) {
 		CookieName:         "access_token",
 		CookieSecure:       cookieSecure,
 		CORSAllowedOrigins: parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:5173"}),
+		AdminEmails:        parseLowerCSVEnv("ADMIN_EMAILS"),
 		ReadTimeout:        10 * time.Second,
 		WriteTimeout:       15 * time.Second,
 		IdleTimeout:        60 * time.Second,
@@ -110,6 +112,18 @@ func parseCSVEnv(key string, fallback []string) []string {
 	}
 	if len(out) == 0 {
 		return fallback
+	}
+	return out
+}
+
+func parseLowerCSVEnv(key string) []string {
+	raw := parseCSVEnv(key, nil)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		out = append(out, strings.ToLower(item))
 	}
 	return out
 }

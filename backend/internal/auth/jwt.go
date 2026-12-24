@@ -12,6 +12,7 @@ var ErrInvalidToken = errors.New("token tidak valid atau sudah kedaluwarsa")
 
 type Claims struct {
 	Username string `json:"username"`
+	Role     Role   `json:"role"`
 	jwt.RegisteredClaims
 }
 
@@ -35,8 +36,13 @@ func (m *TokenManager) ExpiresIn() time.Duration {
 
 func (m *TokenManager) Generate(user User) (string, error) {
 	now := time.Now().UTC()
+	role := user.Role
+	if !IsValidAccountRole(role) {
+		role = RoleUser
+	}
 	claims := Claims{
 		Username: user.Username,
+		Role:     role,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   user.ID,
 			Issuer:    m.issuer,

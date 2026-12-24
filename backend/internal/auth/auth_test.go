@@ -42,6 +42,9 @@ func (m *memoryRepo) CreateUser(_ context.Context, user User) (User, error) {
 
 	m.nextID++
 	now := time.Now().UTC()
+	if !IsValidAccountRole(user.Role) {
+		user.Role = RoleUser
+	}
 	user.ID = fmt.Sprintf("user-%d", m.nextID)
 	user.CreatedAt = now
 	user.UpdatedAt = now
@@ -117,6 +120,9 @@ func TestRegisterAndLogin(t *testing.T) {
 	if regResp.User.Username != "budisantoso" {
 		t.Fatalf("expected normalized username, got %q", regResp.User.Username)
 	}
+	if regResp.User.Role != RoleUser {
+		t.Fatalf("expected default role %q, got %q", RoleUser, regResp.User.Role)
+	}
 
 	claims, err := tokens.Verify(regResp.Token)
 	if err != nil {
@@ -124,6 +130,9 @@ func TestRegisterAndLogin(t *testing.T) {
 	}
 	if claims.Subject != regResp.User.ID {
 		t.Fatalf("expected subject %q, got %q", regResp.User.ID, claims.Subject)
+	}
+	if claims.Role != RoleUser {
+		t.Fatalf("expected token role %q, got %q", RoleUser, claims.Role)
 	}
 
 	// Login with email
@@ -259,5 +268,124 @@ func TestRequireAuthMiddleware(t *testing.T) {
 	protected.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 with cookie token, got %d", rec.Code)
+	}
+}
+
+func TestBootstrapAdminRoleOnRegister(t *testing.T) {
+	ctx := context.Background()
+	svc, tokens := newTestService(t)
+	svc.SetBootstrapAdminEmails([]string{"Admin@Domain.COM"})
+
+	adminResp, err := svc.Register(ctx, RegisterRequest{
+		FirstName: "Super",
+		LastName:  "Admin",
+		Email:     "admin@domain.com",
+		Username:  "superadmin",
+		Password:  "rahasia123",
+		Confirmed: "rahasia123",
+	})
+	if err != nil {
+		t.Fatalf("Register admin failed: %v", err)
+	}
+	if adminResp.User.Role != RoleAdmin {
+		t.Fatalf("expected role %q, got %q", RoleAdmin, adminResp.User.Role)
+	}
+	claims, err := tokens.Verify(adminResp.Token)
+	if err != nil || claims.Role != RoleAdmin {
+		t.Fatalf("expected admin claim in token, got %+v (err=%v)", claims, err)
+	}
+}
+
+func TestOptionalAuthAndRequireRoleMiddleware(t *testing.T) {
+	tokens := NewTokenManager("test-secret-that-is-at-least-32-chars-long", "test-issuer", time.Hour)
+	adminToken, err := tokens.Generate(User{ID: "admin-1", Username: "admin", Role: RoleAdmin})
+	if err != nil {
+		t.Fatalf("Generate admin token: %v", err)
+	}
+	userToken, err := tokens.Generate(User{ID: "user-1", Username: "user", Role: RoleUser})
+	if err != nil {
+		t.Fatalf("Generate user token: %v", err)
+	}
+
+	liveRoles := map[string]Role{
+		"admin-1": RoleAdmin,
+		"user-1":  RoleUser,
+	}
+	resolver := func(_ context.Context, id string) (Role, error) {
+		r, ok := liveRoles[id]
+		if !ok {
+			return "", ErrUserNotFound
+		}
+		return r, nil
+	}
+
+	optHandler := OptionalAuth(tokens, "access_token", resolver)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(string(UserRoleFromContext(r.Context()))))
+	}))
+
+	// No token -> guest
+	rec := httptest.NewRecorder()
+	optHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/access/me", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != string(RoleGuest) {
+		t.Fatalf("expected 200 guest, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// Invalid token -> guest
+	req := httptest.NewRequest(http.MethodGet, "/api/access/me", nil)
+	req.Header.Set("Authorization", "Bearer invalid-token")
+	rec = httptest.NewRecorder()
+	optHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != string(RoleGuest) {
+		t.Fatalf("expected 200 guest for invalid token, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// Deleted user -> guest
+	deletedToken, _ := tokens.Generate(User{ID: "deleted-1", Username: "gone", Role: RoleAdmin})
+	req = httptest.NewRequest(http.MethodGet, "/api/access/me", nil)
+	req.Header.Set("Authorization", "Bearer "+deletedToken)
+	rec = httptest.NewRecorder()
+	optHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != string(RoleGuest) {
+		t.Fatalf("expected 200 guest for deleted user, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	adminOnly := RequireRole(tokens, "access_token", resolver, RoleAdmin)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Guest -> 401
+	rec = httptest.NewRecorder()
+	adminOnly.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/admin/users", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest, got %d", rec.Code)
+	}
+
+	// User -> 403
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	rec = httptest.NewRecorder()
+	adminOnly.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for user, got %d", rec.Code)
+	}
+
+	// Admin -> 200
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	rec = httptest.NewRecorder()
+	adminOnly.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin, got %d", rec.Code)
+	}
+
+	// Demoted admin with old JWT -> immediately 403
+	liveRoles["admin-1"] = RoleUser
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	rec = httptest.NewRecorder()
+	adminOnly.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for demoted admin, got %d", rec.Code)
 	}
 }

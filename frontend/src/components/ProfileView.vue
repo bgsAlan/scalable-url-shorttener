@@ -9,8 +9,10 @@ import {
     type User,
 } from '../lib/api'
 import PasswordInput from './PasswordInput.vue'
+import RoleBadge from './RoleBadge.vue'
+import AccessManagementPanel from './AccessManagementPanel.vue'
 
-type ProfileTab = 'profile' | 'password' | 'account'
+type ProfileTab = 'profile' | 'password' | 'access' | 'account'
 
 const props = withDefaults(
     defineProps<{
@@ -322,7 +324,9 @@ async function handleDeleteAccount() {
 
 <template>
     <main class="auth-page">
-        <section class="profile-card">
+        <section
+            :class="activeTab === 'access' ? 'access-card' : 'profile-card'"
+        >
             <header
                 class="mb-6 flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between"
             >
@@ -334,9 +338,12 @@ async function handleDeleteAccount() {
                         {{ initials }}
                     </div>
                     <div class="min-w-0">
-                        <h1 class="truncate text-xl font-semibold tracking-tight text-slate-900">
-                            {{ fullName }}
-                        </h1>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <h1 class="truncate text-xl font-semibold tracking-tight text-slate-900">
+                                {{ fullName }}
+                            </h1>
+                            <RoleBadge :role="user.role" />
+                        </div>
                         <p class="truncate text-sm text-slate-500">
                             @{{ user.username }} · {{ user.email }}
                         </p>
@@ -381,6 +388,18 @@ async function handleDeleteAccount() {
                     @click="switchTab('password')"
                 >
                     Password
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="activeTab === 'access'"
+                    class="tab-btn"
+                    :class="
+                        activeTab === 'access' ? 'tab-btn-active' : 'tab-btn-inactive'
+                    "
+                    @click="switchTab('access')"
+                >
+                    Akses
                 </button>
                 <button
                     type="button"
@@ -646,6 +665,15 @@ async function handleDeleteAccount() {
                     </button>
                 </div>
             </form>
+
+            <!-- Tab: Akses (Access Management) -->
+            <AccessManagementPanel
+                v-else-if="activeTab === 'access'"
+                :current-user="user"
+                @error="errorMessage = $event"
+                @success="successMessage = $event"
+                @clear-status="clearStatus"
+            />
 
             <!-- Tab: Akun (Delete Account) -->
             <div v-else class="space-y-4">

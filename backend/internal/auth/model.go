@@ -8,6 +8,7 @@ type User struct {
 	LastName     string    `json:"lastName"`
 	Email        string    `json:"email"`
 	Username     string    `json:"username"`
+	Role         Role      `json:"role"`
 	PasswordHash string    `json:"-"`
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`

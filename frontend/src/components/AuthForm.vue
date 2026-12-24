@@ -35,6 +35,7 @@ const emit = defineEmits<{
     login: [payload: LoginPayload];
     register: [payload: RegisterPayload];
     "clear-status": [];
+    "continue-guest": [];
 }>();
 
 const mode = ref<AuthMode>("login");
@@ -375,6 +376,17 @@ function handleRegister() {
                     </button>
                 </p>
             </form>
+
+            <div class="mt-6 border-t border-slate-200 pt-4 text-center">
+                <button
+                    type="button"
+                    class="btn-secondary"
+                    :disabled="loading"
+                    @click="emit('continue-guest')"
+                >
+                    Lanjutkan sebagai Guest (Tamu)
+                </button>
+            </div>
         </section>
     </main>
 </template>

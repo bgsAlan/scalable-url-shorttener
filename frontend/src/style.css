@@ -1,0 +1,110 @@
+@import "tailwindcss";
+
+@theme {
+    --color-primary: #4f46e5;
+    --color-primary-hover: #4338ca;
+    --color-danger: #dc2626;
+    --color-surface: #ffffff;
+    --color-canvas: #f8fafc;
+}
+
+@layer base {
+    body {
+        @apply bg-canvas text-slate-900 antialiased;
+    }
+}
+
+@layer components {
+    /* Layout & card */
+    .auth-page {
+        @apply flex min-h-screen items-center justify-center px-4 py-10;
+    }
+
+    .auth-card {
+        @apply w-full max-w-md rounded-2xl border border-slate-200 bg-surface p-6 shadow-sm sm:p-8;
+    }
+
+    .profile-card {
+        @apply w-full max-w-xl rounded-2xl border border-slate-200 bg-surface p-6 shadow-sm sm:p-8;
+    }
+
+    .auth-title {
+        @apply text-2xl font-semibold tracking-tight text-slate-900;
+    }
+
+    .auth-subtitle {
+        @apply mt-1.5 text-sm text-slate-500;
+    }
+
+    /* Tabs */
+    .tab-group {
+        @apply mb-6 grid grid-cols-2 rounded-xl bg-slate-100 p-1;
+    }
+
+    .profile-tab-group {
+        @apply mb-6 grid grid-cols-3 rounded-xl bg-slate-100 p-1;
+    }
+
+    .tab-btn {
+        @apply cursor-pointer rounded-lg py-2 text-sm font-medium transition;
+    }
+
+    .tab-btn-active {
+        @apply bg-surface text-slate-900 shadow-xs;
+    }
+
+    .tab-btn-inactive {
+        @apply text-slate-500 hover:text-slate-700;
+    }
+
+    /* Alerts */
+    .alert {
+        @apply mb-4 rounded-lg border px-3.5 py-2.5 text-sm;
+    }
+
+    .alert-error {
+        @apply border-red-200 bg-red-50 text-red-700;
+    }
+
+    .alert-success {
+        @apply border-emerald-200 bg-emerald-50 text-emerald-700;
+    }
+
+    /* Forms */
+    .form-label {
+        @apply mb-1.5 block text-sm font-medium text-slate-700;
+    }
+
+    .form-input {
+        @apply w-full rounded-lg border border-slate-300 bg-surface px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none;
+    }
+
+    .form-input-error {
+        @apply border-red-500 focus:border-red-500 focus:ring-red-500/20;
+    }
+
+    .form-error-text {
+        @apply mt-1.5 text-xs text-danger;
+    }
+
+    .input-toggle-btn {
+        @apply absolute inset-y-0 right-0 flex cursor-pointer items-center px-3 text-xs font-medium text-slate-500 hover:text-slate-700;
+    }
+
+    /* Buttons */
+    .btn-primary {
+        @apply w-full cursor-pointer rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-white transition hover:bg-primary-hover focus:ring-2 focus:ring-primary/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60;
+    }
+
+    .btn-secondary {
+        @apply w-full cursor-pointer rounded-lg border border-slate-300 bg-surface px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 focus:ring-2 focus:ring-slate-300/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60;
+    }
+
+    .btn-danger {
+        @apply w-full cursor-pointer rounded-lg bg-danger px-4 py-2.5 text-sm font-medium text-white transition hover:bg-red-700 focus:ring-2 focus:ring-danger/40 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60;
+    }
+
+    .btn-link {
+        @apply cursor-pointer font-medium text-primary hover:text-primary-hover hover:underline;
+    }
+}

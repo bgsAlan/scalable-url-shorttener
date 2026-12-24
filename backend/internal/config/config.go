@@ -1,0 +1,153 @@
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	AppEnv             string
+	Port               string
+	DatabaseURL        string
+	JWTSecret          string
+	JWTIssuer          string
+	JWTExpiresIn       time.Duration
+	CookieName         string
+	CookieSecure       bool
+	CORSAllowedOrigins []string
+	ReadTimeout        time.Duration
+	WriteTimeout       time.Duration
+	IdleTimeout        time.Duration
+}
+
+func Load() (Config, error) {
+	if err := loadDotEnv(".env"); err != nil {
+		return Config{}, fmt.Errorf("load .env: %w", err)
+	}
+
+	appEnv := getEnv("APP_ENV", "development")
+
+	jwtExpiresIn, err := time.ParseDuration(getEnv("JWT_EXPIRES_IN", "24h"))
+	if err != nil || jwtExpiresIn <= 0 {
+		return Config{}, errors.New("JWT_EXPIRES_IN must be a positive duration (e.g. 24h)")
+	}
+
+	cookieSecure, err := parseBoolEnv("COOKIE_SECURE", appEnv == "production")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg := Config{
+		AppEnv:             appEnv,
+		Port:               getEnv("PORT", "8080"),
+		DatabaseURL:        getEnv("DATABASE_URL", "postgres://app_user:dev_secret_change_me@localhost:5432/urlshortener?sslmode=disable"),
+		JWTSecret:          os.Getenv("JWT_SECRET"),
+		JWTIssuer:          getEnv("JWT_ISSUER", "scalable-url-shortener"),
+		JWTExpiresIn:       jwtExpiresIn,
+		CookieName:         "access_token",
+		CookieSecure:       cookieSecure,
+		CORSAllowedOrigins: parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:5173"}),
+		ReadTimeout:        10 * time.Second,
+		WriteTimeout:       15 * time.Second,
+		IdleTimeout:        60 * time.Second,
+	}
+
+	if cfg.JWTSecret == "" {
+		if cfg.AppEnv == "production" {
+			return Config{}, errors.New("JWT_SECRET is required in production")
+		}
+		cfg.JWTSecret = "dev-only-jwt-secret-change-me-at-least-32-chars"
+	}
+
+	if len(cfg.JWTSecret) < 32 {
+		return Config{}, errors.New("JWT_SECRET must be at least 32 characters")
+	}
+
+	if cfg.DatabaseURL == "" {
+		return Config{}, errors.New("DATABASE_URL is required")
+	}
+
+	return cfg, nil
+}
+
+func getEnv(key, fallback string) string {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(val)
+}
+
+func parseBoolEnv(key string, fallback bool) (bool, error) {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(val))
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func parseCSVEnv(key string, fallback []string) []string {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	parts := strings.Split(val, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return fallback
+	}
+	return out
+}
+
+// loadDotEnv loads key=value pairs from path if the file exists, without overriding existing env vars.
+func loadDotEnv(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		if key == "" {
+			continue
+		}
+		if _, exists := os.LookupEnv(key); !exists {
+			if err := os.Setenv(key, val); err != nil {
+				return err
+			}
+		}
+	}
+	return scanner.Err()
+}

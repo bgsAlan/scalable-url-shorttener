@@ -11,8 +11,9 @@ import {
 import PasswordInput from './PasswordInput.vue'
 import RoleBadge from './RoleBadge.vue'
 import AccessManagementPanel from './AccessManagementPanel.vue'
+import UrlShortenerPanel from './UrlShortenerPanel.vue'
 
-type ProfileTab = 'profile' | 'password' | 'access' | 'account'
+type ProfileTab = 'shortener' | 'profile' | 'password' | 'access' | 'account'
 
 const props = withDefaults(
     defineProps<{
@@ -30,7 +31,7 @@ const emit = defineEmits<{
     logout: []
 }>()
 
-const activeTab = ref<ProfileTab>('profile')
+const activeTab = ref<ProfileTab>('shortener')
 const isEditing = ref(false)
 const showDeleteConfirm = ref(false)
 const deleteAcknowledged = ref(false)
@@ -325,7 +326,11 @@ async function handleDeleteAccount() {
 <template>
     <main class="auth-page">
         <section
-            :class="activeTab === 'access' ? 'access-card' : 'profile-card'"
+            :class="
+                activeTab === 'access' || activeTab === 'shortener'
+                    ? 'access-card'
+                    : 'profile-card'
+            "
         >
             <header
                 class="mb-6 flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between"
@@ -362,9 +367,21 @@ async function handleDeleteAccount() {
 
             <div
                 role="tablist"
-                aria-label="Manajemen profil"
+                aria-label="Menu aplikasi"
                 class="profile-tab-group"
             >
+                <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="activeTab === 'shortener'"
+                    class="tab-btn"
+                    :class="
+                        activeTab === 'shortener' ? 'tab-btn-active' : 'tab-btn-inactive'
+                    "
+                    @click="switchTab('shortener')"
+                >
+                    Shortener
+                </button>
                 <button
                     type="button"
                     role="tab"
@@ -423,8 +440,14 @@ async function handleDeleteAccount() {
                 {{ successMessage }}
             </div>
 
+            <!-- Tab: Shortener -->
+            <UrlShortenerPanel
+                v-if="activeTab === 'shortener'"
+                :current-user="user"
+            />
+
             <!-- Tab: Profil (View & Update) -->
-            <div v-if="activeTab === 'profile'">
+            <div v-else-if="activeTab === 'profile'">
                 <div v-if="!isEditing" class="space-y-5">
                     <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                         <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">

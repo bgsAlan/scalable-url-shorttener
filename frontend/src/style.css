@@ -46,7 +46,7 @@
     }
 
     .profile-tab-group {
-        @apply mb-6 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 sm:grid-cols-4;
+        @apply mb-6 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 sm:grid-cols-5;
     }
 
     .tab-btn {

@@ -77,17 +77,39 @@ export interface DeleteAccountPayload {
 interface ApiErrorBody {
     error?: string
     fields?: Record<string, string>
+    field?: string
+    collision?: boolean
+    reason?: string
+    suggestions?: string[]
+    retryLog?: string[]
+    guestQuota?: GuestQuota
 }
 
 export class ApiError extends Error {
     status: number
     fields?: Record<string, string>
+    field?: string
+    collision?: boolean
+    reason?: string
+    suggestions?: string[]
+    retryLog?: string[]
+    guestQuota?: GuestQuota
 
-    constructor(status: number, message: string, fields?: Record<string, string>) {
+    constructor(
+        status: number,
+        message: string,
+        extras?: Omit<ApiErrorBody, 'error'>,
+    ) {
         super(message)
         this.name = 'ApiError'
         this.status = status
-        this.fields = fields
+        this.fields = extras?.fields
+        this.field = extras?.field
+        this.collision = extras?.collision
+        this.reason = extras?.reason
+        this.suggestions = extras?.suggestions
+        this.retryLog = extras?.retryLog
+        this.guestQuota = extras?.guestQuota
     }
 }
 
@@ -109,7 +131,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         throw new ApiError(
             response.status,
             data.error ?? 'Terjadi kesalahan saat menghubungi server.',
-            data.fields,
+            {
+                fields: data.fields,
+                field: data.field,
+                collision: data.collision,
+                reason: data.reason,
+                suggestions: data.suggestions,
+                retryLog: data.retryLog,
+                guestQuota: data.guestQuota,
+            },
         )
     }
 
@@ -210,4 +240,119 @@ export function deleteUserApi(userId: string): Promise<{ message: string }> {
             method: 'DELETE',
         },
     )
+}
+
+export type ShortCodeMode = 'auto' | 'custom'
+
+export interface ShortUrlItem {
+    id: string
+    userId?: string
+    code: string
+    originalUrl: string
+    normalizedUrl: string
+    mode: ShortCodeMode
+    collisionRetries: number
+    clicks: number
+    createdAt: string
+    updatedAt: string
+}
+
+export interface ShortUrlSummary {
+    total: number
+    auto: number
+    custom: number
+    clicks: number
+}
+
+export interface CreateShortUrlApiPayload {
+    originalUrl: string
+    mode: ShortCodeMode
+    customAlias?: string
+    codeLength?: number
+    preferredCode?: string
+    simulateCollisions?: boolean
+}
+
+export interface GuestQuota {
+    limited: boolean
+    limit: number
+    used: number
+    remaining: number
+}
+
+export interface CreateShortUrlApiResponse {
+    message: string
+    url: ShortUrlItem
+    retryLog?: string[]
+    guestQuota?: GuestQuota
+}
+
+export interface AliasCheckApiResponse {
+    alias: string
+    available: boolean
+    status: 'empty' | 'valid' | 'invalid' | 'reserved' | 'taken'
+    error?: string
+    suggestions?: string[]
+}
+
+export interface GenerateCodeApiResponse {
+    code: string
+    length: number
+}
+
+export interface ListShortUrlsApiResponse {
+    urls: ShortUrlItem[]
+    summary: ShortUrlSummary
+}
+
+export function createShortUrlApi(
+    payload: CreateShortUrlApiPayload,
+): Promise<CreateShortUrlApiResponse> {
+    return request<CreateShortUrlApiResponse>('/api/urls', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    })
+}
+
+export function checkShortAliasApi(
+    alias: string,
+): Promise<AliasCheckApiResponse> {
+    const query = new URLSearchParams({ alias })
+    return request<AliasCheckApiResponse>(`/api/urls/check?${query.toString()}`)
+}
+
+export function generateShortCodeApi(
+    length: number,
+): Promise<GenerateCodeApiResponse> {
+    const query = new URLSearchParams({ length: String(length) })
+    return request<GenerateCodeApiResponse>(`/api/urls/generate?${query.toString()}`)
+}
+
+export function listShortUrlsApi(params?: {
+    search?: string
+    mode?: '' | ShortCodeMode
+    scope?: '' | 'all'
+}): Promise<ListShortUrlsApiResponse> {
+    const query = new URLSearchParams()
+    if (params?.search?.trim()) {
+        query.set('search', params.search.trim())
+    }
+    if (params?.mode) {
+        query.set('mode', params.mode)
+    }
+    if (params?.scope === 'all') {
+        query.set('scope', 'all')
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<ListShortUrlsApiResponse>(`/api/urls${suffix}`)
+}
+
+export function deleteShortUrlApi(id: string): Promise<{ message: string }> {
+    return request<{ message: string }>(`/api/urls/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+    })
+}
+
+export function getGuestQuotaApi(): Promise<GuestQuota> {
+    return request<GuestQuota>('/api/urls/quota')
 }

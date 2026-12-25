@@ -1,0 +1,212 @@
+package shortener
+
+import (
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"scalable-url-shortener/backend/internal/auth"
+	"scalable-url-shortener/backend/internal/httpx"
+)
+
+type Handler struct {
+	service *Service
+	logger  *slog.Logger
+}
+
+func NewHandler(service *Service, logger *slog.Logger) *Handler {
+	return &Handler{
+		service: service,
+		logger:  logger,
+	}
+}
+
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var req CreateRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	userID, _ := auth.UserIDFromContext(r.Context())
+	resp, err := h.service.Create(r.Context(), userID, guestKeyFromRequest(r), req, r.Host)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) Quota(w http.ResponseWriter, r *http.Request) {
+	userID, _ := auth.UserIDFromContext(r.Context())
+	quota, err := h.service.GetGuestQuota(r.Context(), userID, guestKeyFromRequest(r))
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, quota)
+}
+
+func guestKeyFromRequest(r *http.Request) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	host = strings.TrimSpace(host)
+	if host == "::1" {
+		host = "127.0.0.1"
+	}
+	if host == "" {
+		host = "unknown"
+	}
+	return "ip:" + host
+}
+
+func (h *Handler) CheckAlias(w http.ResponseWriter, r *http.Request) {
+	alias := r.URL.Query().Get("alias")
+	resp, err := h.service.CheckAlias(r.Context(), alias)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) GenerateCode(w http.ResponseWriter, r *http.Request) {
+	length := DefaultCodeLength
+	if raw := r.URL.Query().Get("length"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			httpx.WriteValidationError(w, "Parameter length harus berupa angka.", map[string]string{
+				"length": "Parameter length harus berupa angka.",
+			})
+			return
+		}
+		length = parsed
+	}
+
+	code, usedLen, err := h.service.GenerateUniquePreviewCode(r.Context(), length)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, GenerateCodeResponse{
+		Code:   code,
+		Length: usedLen,
+	})
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+
+	query := r.URL.Query()
+	resp, err := h.service.List(
+		r.Context(),
+		actorID,
+		actorRole,
+		query.Get("search"),
+		query.Get("mode"),
+		query.Get("scope"),
+	)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+	targetID := r.PathValue("id")
+
+	if err := h.service.Delete(r.Context(), actorID, actorRole, targetID); err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, MessageResponse{
+		Message: "Short URL berhasil dihapus.",
+	})
+}
+
+func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	item, err := h.service.ResolveForRedirect(r.Context(), code)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
+			return
+		}
+		h.logger.Error("short url redirect error", "code", code, "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "Terjadi kesalahan pada server.")
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, item.NormalizedURL, http.StatusFound)
+}
+
+func (h *Handler) writeError(w http.ResponseWriter, err error) {
+	var validationErr *auth.ValidationError
+	var collisionErr *CollisionError
+	var guestLimitErr *GuestLimitError
+
+	switch {
+	case errors.As(err, &validationErr):
+		httpx.WriteValidationError(w, validationErr.Message, validationErr.Fields)
+	case errors.As(err, &guestLimitErr):
+		httpx.WriteJSON(w, http.StatusTooManyRequests, guestLimitErrorResponse{
+			Error:      guestLimitErr.Message,
+			GuestQuota: guestLimitErr.Quota,
+		})
+	case errors.As(err, &collisionErr):
+		httpx.WriteJSON(w, http.StatusConflict, collisionErrorResponse{
+			Error:       collisionErr.Message,
+			Field:       collisionErr.Field,
+			Collision:   true,
+			Reason:      collisionErr.Reason,
+			Suggestions: collisionErr.Suggestions,
+			RetryLog:    collisionErr.RetryLog,
+		})
+	case errors.Is(err, ErrNotFound):
+		httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
+	case errors.Is(err, ErrForbidden):
+		httpx.WriteError(w, http.StatusForbidden, ErrForbidden.Error())
+	case errors.Is(err, ErrCodeTaken):
+		httpx.WriteJSON(w, http.StatusConflict, collisionErrorResponse{
+			Error:     ErrCodeTaken.Error(),
+			Field:     "customAlias",
+			Collision: true,
+			Reason:    "taken",
+		})
+	case errors.Is(err, ErrCollisionExhaust):
+		httpx.WriteJSON(w, http.StatusConflict, collisionErrorResponse{
+			Error:     ErrCollisionExhaust.Error(),
+			Field:     "code",
+			Collision: true,
+			Reason:    "exhausted",
+		})
+	default:
+		h.logger.Error("shortener handler error", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "Terjadi kesalahan pada server.")
+	}
+}

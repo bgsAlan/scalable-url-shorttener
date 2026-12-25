@@ -384,7 +384,7 @@ function handleRegister() {
                     :disabled="loading"
                     @click="emit('continue-guest')"
                 >
-                    Lanjutkan sebagai Guest (Tamu)
+                    Coba URL Shortener sebagai Guest
                 </button>
             </div>
         </section>

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +17,7 @@ import (
 	"scalable-url-shortener/backend/internal/database"
 	"scalable-url-shortener/backend/internal/httpx"
 	"scalable-url-shortener/backend/internal/profile"
+	"scalable-url-shortener/backend/internal/shortener"
 	"scalable-url-shortener/backend/migrations"
 )
 
@@ -94,6 +96,17 @@ func main() {
 	accessService := access.NewService(accessRepo)
 	accessHandler := access.NewHandler(accessService, logger)
 
+	shortenerRepo := shortener.NewPostgresRepository(pool)
+	shortenerService := shortener.NewService(shortenerRepo, cfg.AppEnv != "production")
+	selfHosts := []string{"localhost:" + cfg.Port, "127.0.0.1:" + cfg.Port}
+	for _, origin := range cfg.CORSAllowedOrigins {
+		if parsed, err := url.Parse(origin); err == nil && parsed.Host != "" {
+			selfHosts = append(selfHosts, parsed.Host)
+		}
+	}
+	shortenerService.SetSelfHosts(selfHosts...)
+	shortenerHandler := shortener.NewHandler(shortenerService, logger)
+
 	requireAuth := auth.RequireAuth(tokenManager, cfg.CookieName)
 	optionalAuth := auth.OptionalAuth(tokenManager, cfg.CookieName, accessService.ResolveRole)
 	requireAdmin := auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleAdmin)
@@ -153,6 +166,32 @@ func main() {
 		"DELETE /api/admin/users/{id}",
 		requireAdmin(http.HandlerFunc(accessHandler.DeleteUser)),
 	)
+
+	mux.Handle(
+		"POST /api/urls",
+		optionalAuth(http.HandlerFunc(shortenerHandler.Create)),
+	)
+	mux.Handle(
+		"GET /api/urls/check",
+		optionalAuth(http.HandlerFunc(shortenerHandler.CheckAlias)),
+	)
+	mux.Handle(
+		"GET /api/urls/generate",
+		optionalAuth(http.HandlerFunc(shortenerHandler.GenerateCode)),
+	)
+	mux.Handle(
+		"GET /api/urls/quota",
+		optionalAuth(http.HandlerFunc(shortenerHandler.Quota)),
+	)
+	mux.Handle(
+		"GET /api/urls",
+		requireAuth(http.HandlerFunc(shortenerHandler.List)),
+	)
+	mux.Handle(
+		"DELETE /api/urls/{id}",
+		requireAuth(http.HandlerFunc(shortenerHandler.Delete)),
+	)
+	mux.HandleFunc("GET /s/{code}", shortenerHandler.Redirect)
 
 	handler := httpx.Recover(logger)(
 		httpx.RequestLogger(logger)(

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { RoleDefinition } from '../lib/api'
 import RoleBadge from './RoleBadge.vue'
+import UrlShortenerPanel from './UrlShortenerPanel.vue'
 
 defineProps<{
     roles: RoleDefinition[]
@@ -34,13 +35,13 @@ function labelPermission(key: string): string {
                 <div class="space-y-1.5">
                     <div class="flex flex-wrap items-center gap-2.5">
                         <h1 class="text-2xl font-semibold tracking-tight text-slate-900">
-                            Mode Guest Access
+                            URL Shortener
                         </h1>
                         <RoleBadge role="guest" />
                     </div>
                     <p class="text-sm text-slate-500">
-                        Anda sedang mengakses aplikasi sebagai tamu tanpa login. Masuk atau buat
-                        akun untuk mendapatkan akses User.
+                        Coba fitur perpendek URL sebagai tamu tanpa login. Masuk atau buat
+                        akun untuk fitur profil dan manajemen akses.
                     </p>
                 </div>
 
@@ -53,7 +54,12 @@ function labelPermission(key: string): string {
                 </button>
             </header>
 
-            <section class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5">
+            <UrlShortenerPanel @go-login="emit('go-login')" />
+
+            <section
+                v-if="permissions.length > 0"
+                class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5"
+            >
                 <h2 class="text-sm font-semibold text-slate-900">
                     Hak Akses Aktif Anda
                 </h2>
@@ -72,7 +78,7 @@ function labelPermission(key: string): string {
                 </ul>
             </section>
 
-            <section class="space-y-3">
+            <section v-if="roles.length > 0" class="space-y-3">
                 <div>
                     <h2 class="text-base font-semibold text-slate-900">
                         Perbandingan Level Akses

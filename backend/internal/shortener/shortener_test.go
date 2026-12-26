@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -74,6 +75,16 @@ func (m *memoryRepo) ExistsByCode(_ context.Context, code string) (bool, error) 
 	defer m.mu.Unlock()
 	_, exists := m.byCode[strings.ToLower(strings.TrimSpace(code))]
 	return exists, nil
+}
+
+func (m *memoryRepo) FindByCode(_ context.Context, code string) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.byCode[strings.ToLower(strings.TrimSpace(code))]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	return m.items[id], nil
 }
 
 func (m *memoryRepo) FindByID(_ context.Context, id string) (ShortURL, error) {
@@ -145,6 +156,26 @@ func (m *memoryRepo) ResolveAndIncrementClicks(_ context.Context, code string) (
 	}
 	item := m.items[id]
 	item.Clicks++
+	item.UpdatedAt = time.Now().UTC()
+	m.items[id] = item
+	return item, nil
+}
+
+func (m *memoryRepo) UpdateLinkStatus(_ context.Context, id string, status LinkStatusUpdate) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.items[id]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	s := status.Status
+	item.LastLinkStatus = &s
+	item.LastHTTPStatus = status.HTTPStatus
+	t := status.CheckedAt
+	item.LastCheckedAt = &t
+	item.LastStatusError = status.Error
+	ms := status.ResponseTimeMs
+	item.LastResponseTimeMs = &ms
 	item.UpdatedAt = time.Now().UTC()
 	m.items[id] = item
 	return item, nil
@@ -564,5 +595,404 @@ func TestGuestQuotaLimit(t *testing.T) {
 	})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for authenticated user even when guest IP is exhausted, got %d", rec.Code)
+	}
+}
+
+func TestResolveShortURL(t *testing.T) {
+	userID := "user-1"
+	_, _, tokens, handler := newTestEnv(true,
+		ShortURL{
+			ID:            "url-ok",
+			UserID:        &userID,
+			Code:          "VueGuide",
+			OriginalURL:   "https://vuejs.org/guide/introduction.html",
+			NormalizedURL: "https://vuejs.org/guide/introduction.html",
+			Mode:          ModeCustom,
+			Clicks:        4,
+		},
+		ShortURL{
+			ID:            "url-unsafe",
+			UserID:        &userID,
+			Code:          "evil",
+			OriginalURL:   "javascript:alert(1)",
+			NormalizedURL: "javascript:alert(1)",
+			Mode:          ModeCustom,
+		},
+	)
+
+	optionalAuth := auth.OptionalAuth(tokens, "access_token", nil)
+	mux := http.NewServeMux()
+	mux.Handle("GET /api/urls/resolve/{code}", optionalAuth(http.HandlerFunc(handler.Resolve)))
+	mux.HandleFunc("GET /s/{code}", handler.Redirect)
+
+	doGet := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Valid case-insensitive resolve succeeds WITHOUT incrementing clicks or exposing userId
+	rec := doGet("/api/urls/resolve/vueguide")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 resolve, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resolved ResolveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resolved); err != nil {
+		t.Fatalf("decode resolve: %v", err)
+	}
+	if resolved.Code != "VueGuide" || resolved.DestinationHost != "vuejs.org" || resolved.Clicks != 4 || resolved.RedirectPath != "/s/VueGuide" {
+		t.Fatalf("unexpected resolve response: %+v", resolved)
+	}
+	if strings.Contains(rec.Body.String(), "userId") {
+		t.Fatalf("resolve response must not expose private userId: %s", rec.Body.String())
+	}
+	if cache := rec.Header().Get("Cache-Control"); cache != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", cache)
+	}
+
+	// Second resolve still shows 4 clicks (non-mutating)
+	rec = doGet("/api/urls/resolve/VueGuide")
+	if err := json.Unmarshal(rec.Body.Bytes(), &resolved); err != nil {
+		t.Fatalf("decode second resolve: %v", err)
+	}
+	if resolved.Clicks != 4 {
+		t.Fatalf("expected resolve not to increment clicks, got %d", resolved.Clicks)
+	}
+
+	// Invalid code format -> 400
+	for _, bad := range []string{"ab", "-bad", "a--b", "bad!"} {
+		if r := doGet("/api/urls/resolve/" + bad); r.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid code %q, got %d", bad, r.Code)
+		}
+	}
+
+	// Unknown valid code -> 404
+	if r := doGet("/api/urls/resolve/missing-link"); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing code, got %d", r.Code)
+	}
+
+	// Unsafe destination URL blocked on resolve & redirect -> 422
+	if r := doGet("/api/urls/resolve/evil"); r.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for unsafe resolve target, got %d", r.Code)
+	}
+	if r := doGet("/s/evil"); r.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for unsafe redirect target, got %d", r.Code)
+	}
+
+	// Real redirect increments clicks to 5
+	redir := doGet("/s/vueguide")
+	if redir.Code != http.StatusFound || redir.Header().Get("Location") != "https://vuejs.org/guide/introduction.html" {
+		t.Fatalf("unexpected redirect: status=%d location=%q", redir.Code, redir.Header().Get("Location"))
+	}
+	rec = doGet("/api/urls/resolve/vueguide")
+	if err := json.Unmarshal(rec.Body.Bytes(), &resolved); err != nil {
+		t.Fatalf("decode post-redirect resolve: %v", err)
+	}
+	if resolved.Clicks != 5 {
+		t.Fatalf("expected clicks=5 after redirect, got %d", resolved.Clicks)
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"10.0.0.1",
+		"172.16.5.4",
+		"192.168.1.1",
+		"169.254.169.254",
+		"100.64.0.1",
+		"0.0.0.0",
+		"224.0.0.1",
+		"::1",
+		"fe80::1",
+		"fc00::1",
+		"::ffff:127.0.0.1",
+	}
+	for _, raw := range blocked {
+		ip := net.ParseIP(raw)
+		if !isBlockedIP(ip) {
+			t.Errorf("expected IP %s to be blocked", raw)
+		}
+	}
+
+	allowed := []string{
+		"8.8.8.8",
+		"1.1.1.1",
+		"93.184.216.34",
+		"2606:4700:4700::1111",
+	}
+	for _, raw := range allowed {
+		ip := net.ParseIP(raw)
+		if isBlockedIP(ip) {
+			t.Errorf("expected public IP %s to be allowed", raw)
+		}
+	}
+}
+
+func TestHTTPLinkChecker(t *testing.T) {
+	ctx := context.Background()
+
+	var mux http.ServeMux
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/head-405", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/head-403", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ok", http.StatusFound)
+	})
+	mux.HandleFunc("/loop", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	})
+	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(300 * time.Millisecond):
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	})
+
+	server := httptest.NewServer(&mux)
+	defer server.Close()
+
+	// Default checker (SSRF enabled) must block loopback/private targets and invalid schemes.
+	safeChecker := NewHTTPLinkChecker(2 * time.Second)
+	for _, target := range []string{
+		server.URL + "/ok",
+		"http://localhost:8080/api/health",
+		"http://169.254.169.254/latest/meta-data",
+		"javascript:alert(1)",
+	} {
+		res := safeChecker.Check(ctx, target)
+		if res.Status != LinkStatusUnsafe || res.Healthy {
+			t.Fatalf("expected unsafe for %q, got %+v", target, res)
+		}
+	}
+
+	// Test checker allows loopback so we can exercise live HTTP probing against httptest.
+	testChecker := NewHTTPLinkChecker(150 * time.Millisecond)
+	testChecker.allowPrivate = true
+
+	// 200 OK via HEAD
+	res := testChecker.Check(ctx, server.URL+"/ok")
+	if res.Status != LinkStatusActive || !res.Healthy || res.MethodUsed != http.MethodHead || res.HTTPStatus == nil || *res.HTTPStatus != 200 {
+		t.Fatalf("unexpected /ok result: %+v", res)
+	}
+
+	// HEAD 405 fallback to GET 200
+	res = testChecker.Check(ctx, server.URL+"/head-405")
+	if res.Status != LinkStatusActive || !res.Healthy || res.MethodUsed != http.MethodGet || res.HTTPStatus == nil || *res.HTTPStatus != 200 {
+		t.Fatalf("unexpected /head-405 result: %+v", res)
+	}
+
+	// HEAD 403 fallback to GET 200
+	res = testChecker.Check(ctx, server.URL+"/head-403")
+	if res.Status != LinkStatusActive || !res.Healthy || res.MethodUsed != http.MethodGet || res.HTTPStatus == nil || *res.HTTPStatus != 200 {
+		t.Fatalf("unexpected /head-403 result: %+v", res)
+	}
+
+	// Single redirect to /ok
+	res = testChecker.Check(ctx, server.URL+"/redirect")
+	if res.Status != LinkStatusActive || !res.Healthy || !res.Redirected || res.RedirectCount != 1 || res.FinalURL != server.URL+"/ok" {
+		t.Fatalf("unexpected /redirect result: %+v", res)
+	}
+
+	// Redirect loop exceeding max redirects
+	res = testChecker.Check(ctx, server.URL+"/loop")
+	if res.Status != LinkStatusRedirect || res.Healthy {
+		t.Fatalf("unexpected /loop result: %+v", res)
+	}
+
+	// 404 Not Found -> broken
+	res = testChecker.Check(ctx, server.URL+"/missing")
+	if res.Status != LinkStatusBroken || res.Healthy || res.HTTPStatus == nil || *res.HTTPStatus != 404 {
+		t.Fatalf("unexpected /missing result: %+v", res)
+	}
+
+	// Slow endpoint -> timeout
+	res = testChecker.Check(ctx, server.URL+"/slow")
+	if res.Status != LinkStatusTimeout || res.Healthy {
+		t.Fatalf("unexpected /slow result: %+v", res)
+	}
+}
+
+func TestValidateLinkStatusEndpoints(t *testing.T) {
+	now := time.Now().UTC()
+	user1 := auth.User{ID: "user-1", Email: "u1@test.com", Username: "u1", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	user2 := auth.User{ID: "user-2", Email: "u2@test.com", Username: "u2", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	admin := auth.User{ID: "admin-1", Email: "admin@test.com", Username: "admin", Role: auth.RoleAdmin, CreatedAt: now, UpdatedAt: now}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alive":
+			w.WriteHeader(http.StatusOK)
+		case "/dead":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	repo, svc, tokens, handler := newTestEnv(true,
+		ShortURL{
+			ID:            "link-ok",
+			UserID:        strPtr(user1.ID),
+			Code:          "AliveLink",
+			OriginalURL:   server.URL + "/alive",
+			NormalizedURL: server.URL + "/alive",
+			Mode:          ModeCustom,
+			Clicks:        3,
+		},
+		ShortURL{
+			ID:            "link-dead",
+			UserID:        strPtr(user1.ID),
+			Code:          "deadlink",
+			OriginalURL:   server.URL + "/dead",
+			NormalizedURL: server.URL + "/dead",
+			Mode:          ModeCustom,
+		},
+		ShortURL{
+			ID:            "link-unsafe",
+			UserID:        strPtr(user1.ID),
+			Code:          "unsafelink",
+			OriginalURL:   "javascript:alert(1)",
+			NormalizedURL: "javascript:alert(1)",
+			Mode:          ModeCustom,
+		},
+	)
+
+	checker := NewHTTPLinkChecker(2 * time.Second)
+	checker.allowPrivate = true
+	svc.SetLinkChecker(checker)
+
+	u1Token, _ := tokens.Generate(user1)
+	u2Token, _ := tokens.Generate(user2)
+	adminToken, _ := tokens.Generate(admin)
+
+	optionalAuth := auth.OptionalAuth(tokens, "access_token", nil)
+	requireAuth := auth.RequireAuth(tokens, "access_token")
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /api/urls/status/{code}", optionalAuth(http.HandlerFunc(handler.ValidateStatusByCode)))
+	mux.Handle("POST /api/urls/{id}/validate", requireAuth(http.HandlerFunc(handler.ValidateStatusByID)))
+	mux.Handle("GET /api/urls", requireAuth(http.HandlerFunc(handler.List)))
+
+	doReq := func(method, path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Guest can check status by code (case-insensitive) without mutating DB or clicks
+	rec := doReq(http.MethodGet, "/api/urls/status/alivelink", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 status by code, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store")
+	}
+	var statusResp LinkStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("decode status response: %v", err)
+	}
+	if statusResp.Status != LinkStatusActive || !statusResp.Healthy || statusResp.Code != "AliveLink" || statusResp.ID != "" {
+		t.Fatalf("unexpected status response: %+v", statusResp)
+	}
+	item, _ := repo.FindByID(context.Background(), "link-ok")
+	if item.Clicks != 3 || item.LastLinkStatus != nil {
+		t.Fatalf("GET status must not increment clicks or persist status, got clicks=%d status=%v", item.Clicks, item.LastLinkStatus)
+	}
+
+	// Unsafe link returns 200 with status=unsafe
+	rec = doReq(http.MethodGet, "/api/urls/status/unsafelink", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 unsafe status report, got %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("decode unsafe status response: %v", err)
+	}
+	if statusResp.Status != LinkStatusUnsafe || statusResp.Healthy {
+		t.Fatalf("expected unsafe status, got %+v", statusResp)
+	}
+
+	// Invalid code -> 400, missing code -> 404
+	if r := doReq(http.MethodGet, "/api/urls/status/ab", ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid code, got %d", r.Code)
+	}
+	if r := doReq(http.MethodGet, "/api/urls/status/missing-code", ""); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing code, got %d", r.Code)
+	}
+
+	// POST /api/urls/{id}/validate auth & permissions
+	if r := doReq(http.MethodPost, "/api/urls/link-ok/validate", ""); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 guest validate by id, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/link-ok/validate", u2Token); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 non-owner validate by id, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/nonexistent/validate", u1Token); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing id, got %d", r.Code)
+	}
+
+	// Owner validates dead link -> 200 and persisted in repository & list response
+	rec = doReq(http.MethodPost, "/api/urls/link-dead/validate", u1Token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 owner validate, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("decode validate response: %v", err)
+	}
+	if statusResp.ID != "link-dead" || statusResp.Status != LinkStatusBroken || statusResp.Healthy || statusResp.HTTPStatus == nil || *statusResp.HTTPStatus != 404 {
+		t.Fatalf("unexpected owner validate response: %+v", statusResp)
+	}
+
+	// Admin can validate user1's link -> 200 and persisted
+	rec = doReq(http.MethodPost, "/api/urls/link-ok/validate", adminToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin validate, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// List shows persisted status fields
+	rec = doReq(http.MethodGet, "/api/urls", u1Token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 list, got %d", rec.Code)
+	}
+	var listResp ListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	foundBroken := false
+	foundActive := false
+	for _, u := range listResp.URLs {
+		if u.ID == "link-dead" && u.LastLinkStatus != nil && *u.LastLinkStatus == LinkStatusBroken && u.LastHTTPStatus != nil && *u.LastHTTPStatus == 404 && u.LastCheckedAt != nil {
+			foundBroken = true
+		}
+		if u.ID == "link-ok" && u.LastLinkStatus != nil && *u.LastLinkStatus == LinkStatusActive && u.LastHTTPStatus != nil && *u.LastHTTPStatus == 200 && u.LastCheckedAt != nil {
+			foundActive = true
+		}
+	}
+	if !foundBroken || !foundActive {
+		t.Fatalf("expected persisted statuses in list response, got %+v", listResp.URLs)
 	}
 }

@@ -8,6 +8,7 @@ import {
     generateShortCodeApi,
     getGuestQuotaApi,
     listShortUrlsApi,
+    validateLinkStatusByIdApi,
     type AliasCheckApiResponse,
     type GuestQuota,
     type ShortCodeMode,
@@ -18,7 +19,6 @@ import {
 import {
     DEFAULT_CODE_LENGTH,
     MAX_ALIAS_LENGTH,
-    MIN_ALIAS_LENGTH,
     buildShortUrl,
     generateRandomCode,
     getShortBaseUrl,
@@ -27,6 +27,10 @@ import {
     validateAliasFormat,
     validateOriginalUrl,
 } from '../lib/shortener'
+import LinkStatusBadge from './LinkStatusBadge.vue'
+import ResolveUrlPanel from './ResolveUrlPanel.vue'
+
+type ShortenerSubTab = 'create' | 'resolve'
 
 const props = withDefaults(
     defineProps<{
@@ -39,7 +43,11 @@ const props = withDefaults(
 
 const emit = defineEmits<{
     'go-login': []
+    'go-register': []
 }>()
+
+const activeSubTab = ref<ShortenerSubTab>('create')
+const resolveTargetCode = ref('')
 
 const isAuthenticated = computed(() => Boolean(props.currentUser))
 const isAdmin = computed(() => props.currentUser?.role === 'admin')
@@ -50,7 +58,6 @@ const guestQuota = ref<GuestQuota>({
     used: 0,
     remaining: 5,
 })
-const loadingGuestQuota = ref(false)
 const isGuestLimitReached = computed(
     () =>
         !isAuthenticated.value &&
@@ -75,37 +82,38 @@ const serverSummary = ref<ShortUrlSummary>({
 const loadingLinks = ref(false)
 const listError = ref('')
 const deletingId = ref<string | null>(null)
+const validatingId = ref<string | null>(null)
 
 const originalUrl = ref('')
 const urlTouched = ref(false)
-const mode = ref<ShortCodeMode>('auto')
+const useCustomAlias = ref(false)
+const customAlias = ref('')
+const aliasTouched = ref(false)
 const codeLength = ref<number>(DEFAULT_CODE_LENGTH)
 const previewCode = ref<string>(generateRandomCode(DEFAULT_CODE_LENGTH))
 const loadingPreview = ref(false)
-const customAlias = ref('')
-const aliasTouched = ref(false)
-const simulateCollisions = ref(false)
 
 const checkingAlias = ref(false)
 const aliasCheckResult = ref<AliasCheckApiResponse | null>(null)
-const aliasCheckError = ref('')
 
 const submitting = ref(false)
 const formError = ref('')
-const formCollision = ref(false)
 const formSuggestions = ref<string[]>([])
 const lastCreated = ref<ShortUrlItem | null>(null)
-const lastCreatedRetryLog = ref<string[]>([])
 
 const searchQuery = ref('')
 const modeFilter = ref<'' | ShortCodeMode>('')
 const adminScope = ref<'' | 'all'>('')
 const copiedKey = ref<string | null>(null)
 const confirmDeleteId = ref<string | null>(null)
-const pasteHint = ref('')
 
-const shortBaseUrl = computed(() => getShortBaseUrl())
-const shortDomainPrefix = computed(() => `${shortBaseUrl.value}/`)
+const shortHost = computed(() => {
+    try {
+        return new URL(getShortBaseUrl()).host
+    } catch {
+        return 'localhost'
+    }
+})
 
 const urlValidation = computed(() => validateOriginalUrl(originalUrl.value))
 const showUrlError = computed(
@@ -118,23 +126,13 @@ const showUrlError = computed(
 const aliasFormat = computed(() => validateAliasFormat(customAlias.value))
 const showAliasFeedback = computed(
     () =>
-        mode.value === 'custom' &&
+        useCustomAlias.value &&
         (aliasTouched.value || customAlias.value.trim().length > 0) &&
         Boolean(customAlias.value.trim()),
 )
 
-const activePreviewCode = computed(() => {
-    if (mode.value === 'custom') {
-        return customAlias.value.trim() || 'alias-anda'
-    }
-    return previewCode.value
-})
-const activePreviewUrl = computed(() => buildShortUrl(activePreviewCode.value))
-
 const stats = computed<ShortUrlSummary>(() => {
-    if (isAuthenticated.value) {
-        return serverSummary.value
-    }
+    if (isAuthenticated.value) return serverSummary.value
     let auto = 0
     let custom = 0
     let clicks = 0
@@ -143,18 +141,11 @@ const stats = computed<ShortUrlSummary>(() => {
         else auto += 1
         clicks += item.clicks ?? 0
     }
-    return {
-        total: links.value.length,
-        auto,
-        custom,
-        clicks,
-    }
+    return { total: links.value.length, auto, custom, clicks }
 })
 
 const filteredLinks = computed(() => {
-    if (isAuthenticated.value) {
-        return links.value
-    }
+    if (isAuthenticated.value) return links.value
     const query = searchQuery.value.trim().toLowerCase()
     return links.value.filter((item) => {
         if (modeFilter.value && item.mode !== modeFilter.value) return false
@@ -209,7 +200,7 @@ watch(codeLength, () => {
 })
 
 watch(customAlias, (raw) => {
-    if (mode.value !== 'custom') return
+    if (!useCustomAlias.value) return
     scheduleAliasCheck(raw)
 })
 
@@ -228,16 +219,23 @@ watch([modeFilter, adminScope], () => {
 
 function clearFormFeedback() {
     formError.value = ''
-    formCollision.value = false
     formSuggestions.value = []
-    pasteHint.value = ''
+}
+
+function toggleCustomAlias(next: boolean) {
+    useCustomAlias.value = next
+    clearFormFeedback()
+    if (next && customAlias.value.trim()) {
+        scheduleAliasCheck(customAlias.value)
+    } else if (!next) {
+        aliasCheckResult.value = null
+        void refreshPreviewCode()
+    }
 }
 
 function scheduleAliasCheck(raw: string) {
     if (aliasCheckTimer) clearTimeout(aliasCheckTimer)
-    aliasCheckError.value = ''
     const trimmed = raw.trim()
-
     if (!trimmed) {
         checkingAlias.value = false
         aliasCheckResult.value = null
@@ -263,31 +261,21 @@ function scheduleAliasCheck(raw: string) {
             const res = await checkShortAliasApi(trimmed)
             if (currentSeq !== aliasCheckSeq) return
             aliasCheckResult.value = res
-        } catch (err) {
+        } catch {
             if (currentSeq !== aliasCheckSeq) return
             aliasCheckResult.value = null
-            aliasCheckError.value =
-                err instanceof ApiError
-                    ? err.message
-                    : 'Gagal memeriksa ketersediaan alias di server.'
         } finally {
-            if (currentSeq === aliasCheckSeq) {
-                checkingAlias.value = false
-            }
+            if (currentSeq === aliasCheckSeq) checkingAlias.value = false
         }
-    }, 300)
+    }, 280)
 }
 
 async function loadGuestQuota() {
     if (isAuthenticated.value) return
-    loadingGuestQuota.value = true
     try {
-        const res = await getGuestQuotaApi()
-        guestQuota.value = res
+        guestQuota.value = await getGuestQuotaApi()
     } catch {
-        // Biarkan state kuota lokal apa adanya jika server sementara tidak terjangkau
-    } finally {
-        loadingGuestQuota.value = false
+        // Biarkan state default jika server sementara tidak terjangkau
     }
 }
 
@@ -297,7 +285,6 @@ async function refreshPreviewCode() {
         const res = await generateShortCodeApi(codeLength.value)
         previewCode.value = res.code
     } catch {
-        // Fallback lokal agar preview tetap muncul jika server sementara belum siap
         previewCode.value = generateRandomCode(codeLength.value)
     } finally {
         loadingPreview.value = false
@@ -320,25 +307,10 @@ async function loadServerLinks() {
         listError.value =
             err instanceof ApiError
                 ? err.message
-                : 'Gagal memuat daftar short URL dari server.'
+                : 'Gagal memuat daftar tautan.'
     } finally {
         loadingLinks.value = false
     }
-}
-
-function switchMode(nextMode: ShortCodeMode) {
-    mode.value = nextMode
-    clearFormFeedback()
-    if (nextMode === 'auto') {
-        void refreshPreviewCode()
-    } else if (customAlias.value.trim()) {
-        scheduleAliasCheck(customAlias.value)
-    }
-}
-
-function regeneratePreviewCode() {
-    clearFormFeedback()
-    void refreshPreviewCode()
 }
 
 function applyUrlSuggestion(suggested: string) {
@@ -348,57 +320,21 @@ function applyUrlSuggestion(suggested: string) {
 }
 
 function applySuggestedAlias(alias: string) {
-    mode.value = 'custom'
+    useCustomAlias.value = true
     customAlias.value = alias
     aliasTouched.value = true
     clearFormFeedback()
     scheduleAliasCheck(alias)
 }
 
-function switchToAutoFromCollision() {
-    mode.value = 'auto'
-    clearFormFeedback()
-    void refreshPreviewCode()
-}
-
-function clearOriginalUrl() {
-    originalUrl.value = ''
-    urlTouched.value = false
-    clearFormFeedback()
-}
-
-async function handlePasteUrl() {
-    pasteHint.value = ''
-    try {
-        if (!navigator.clipboard?.readText) {
-            pasteHint.value = 'Browser tidak mendukung tempel otomatis. Tekan Ctrl+V.'
-            return
-        }
-        const text = (await navigator.clipboard.readText()).trim()
-        if (!text) {
-            pasteHint.value = 'Clipboard masih kosong.'
-            return
-        }
-        originalUrl.value = text
-        urlTouched.value = true
-        clearFormFeedback()
-    } catch {
-        pasteHint.value = 'Izin clipboard ditolak. Tempel URL secara manual.'
-    }
-}
-
 async function handleSubmit() {
     urlTouched.value = true
-    if (mode.value === 'custom') {
-        aliasTouched.value = true
-    }
+    if (useCustomAlias.value) aliasTouched.value = true
     clearFormFeedback()
     lastCreated.value = null
-    lastCreatedRetryLog.value = []
 
     if (isGuestLimitReached.value) {
-        formError.value =
-            'Batas generate untuk Guest telah tercapai (maksimal 5 kali). Silakan masuk atau daftar akun untuk membuat short URL tanpa batas.'
+        formError.value = 'Kuota gratis habis. Daftar untuk membuat link tanpa batas.'
         return
     }
 
@@ -407,9 +343,9 @@ async function handleSubmit() {
         return
     }
 
-    if (mode.value === 'custom') {
+    if (useCustomAlias.value) {
         if (!customAlias.value.trim()) {
-            formError.value = 'Custom alias wajib diisi jika mode Custom Alias dipilih.'
+            formError.value = 'Masukkan alias yang diinginkan.'
             return
         }
         if (!aliasFormat.value.valid) {
@@ -420,21 +356,17 @@ async function handleSubmit() {
 
     submitting.value = true
     try {
+        const mode: ShortCodeMode = useCustomAlias.value ? 'custom' : 'auto'
         const res = await createShortUrlApi({
             originalUrl: originalUrl.value.trim(),
-            mode: mode.value,
-            customAlias: mode.value === 'custom' ? customAlias.value.trim() : undefined,
+            mode,
+            customAlias: mode === 'custom' ? customAlias.value.trim() : undefined,
             codeLength: codeLength.value,
-            preferredCode: mode.value === 'auto' ? previewCode.value : undefined,
-            simulateCollisions:
-                mode.value === 'auto' ? simulateCollisions.value : false,
+            preferredCode: mode === 'auto' ? previewCode.value : undefined,
         })
 
         lastCreated.value = res.url
-        lastCreatedRetryLog.value = res.retryLog ?? []
-        if (res.guestQuota) {
-            guestQuota.value = res.guestQuota
-        }
+        if (res.guestQuota) guestQuota.value = res.guestQuota
 
         if (isAuthenticated.value) {
             await loadServerLinks()
@@ -448,28 +380,15 @@ async function handleSubmit() {
         customAlias.value = ''
         aliasTouched.value = false
         aliasCheckResult.value = null
-        aliasCheckError.value = ''
         void refreshPreviewCode()
     } catch (err) {
         if (err instanceof ApiError) {
             formError.value = err.message
-            formCollision.value = Boolean(err.collision)
             formSuggestions.value = err.suggestions ?? []
-            if (err.guestQuota) {
-                guestQuota.value = err.guestQuota
-            }
-            if (err.collision && mode.value === 'custom' && err.suggestions) {
-                aliasCheckResult.value = {
-                    alias: customAlias.value.trim(),
-                    available: false,
-                    status: err.reason === 'reserved' ? 'reserved' : 'taken',
-                    error: err.message,
-                    suggestions: err.suggestions,
-                }
-            }
+            if (err.guestQuota) guestQuota.value = err.guestQuota
             return
         }
-        formError.value = 'Gagal terhubung ke server.'
+        formError.value = 'Tidak dapat terhubung ke server.'
     } finally {
         submitting.value = false
     }
@@ -496,12 +415,62 @@ async function copyShortUrl(code: string, key: string) {
             copiedKey.value = null
         }, 1800)
     } catch {
-        formError.value = 'Gagal menyalin URL ke clipboard.'
+        formError.value = 'Gagal menyalin link.'
+    }
+}
+
+function openResolveForCode(code: string) {
+    resolveTargetCode.value = code
+    activeSubTab.value = 'resolve'
+}
+
+async function validateLink(item: ShortUrlItem) {
+    if (!isAuthenticated.value || validatingId.value === item.id) return
+    validatingId.value = item.id
+    listError.value = ''
+    try {
+        const res = await validateLinkStatusByIdApi(item.id)
+        const idx = links.value.findIndex((link) => link.id === item.id)
+        if (idx !== -1) {
+            links.value[idx] = {
+                ...links.value[idx]!,
+                lastLinkStatus: res.status,
+                lastHttpStatus: res.httpStatus,
+                lastCheckedAt: res.checkedAt,
+                lastStatusError: res.error || undefined,
+                lastResponseTimeMs: res.responseTimeMs,
+            }
+        }
+    } catch (err) {
+        listError.value =
+            err instanceof ApiError
+                ? err.message
+                : 'Gagal memvalidasi status tautan.'
+    } finally {
+        if (validatingId.value === item.id) {
+            validatingId.value = null
+        }
+    }
+}
+
+function handleResolveRedirected(code: string) {
+    if (isAuthenticated.value) {
+        if (refreshAfterClickTimer) clearTimeout(refreshAfterClickTimer)
+        refreshAfterClickTimer = setTimeout(() => {
+            void loadServerLinks()
+        }, 650)
+    } else {
+        const target = links.value.find(
+            (link) => link.code.toLowerCase() === code.toLowerCase(),
+        )
+        if (target) {
+            target.clicks = (target.clicks ?? 0) + 1
+            saveGuestHistory(links.value)
+        }
     }
 }
 
 function handleShortLinkClick(item: ShortUrlItem) {
-    // Redirect /s/{code} menaikkan click di server; refresh data sebentar setelahnya
     if (isAuthenticated.value) {
         if (refreshAfterClickTimer) clearTimeout(refreshAfterClickTimer)
         refreshAfterClickTimer = setTimeout(() => {
@@ -521,10 +490,7 @@ async function deleteLink(id: string) {
         links.value = links.value.filter((item) => item.id !== id)
         saveGuestHistory(links.value)
         confirmDeleteId.value = null
-        if (lastCreated.value?.id === id) {
-            lastCreated.value = null
-            lastCreatedRetryLog.value = []
-        }
+        if (lastCreated.value?.id === id) lastCreated.value = null
         return
     }
 
@@ -533,881 +499,550 @@ async function deleteLink(id: string) {
     try {
         await deleteShortUrlApi(id)
         confirmDeleteId.value = null
-        if (lastCreated.value?.id === id) {
-            lastCreated.value = null
-            lastCreatedRetryLog.value = []
-        }
+        if (lastCreated.value?.id === id) lastCreated.value = null
         await loadServerLinks()
     } catch (err) {
         listError.value =
-            err instanceof ApiError
-                ? err.message
-                : 'Gagal menghapus short URL dari server.'
+            err instanceof ApiError ? err.message : 'Gagal menghapus tautan.'
     } finally {
         deletingId.value = null
     }
 }
 
-function formatDate(value: string): string {
-    const date = new Date(value)
-    if (Number.isNaN(date.getTime())) return '-'
-    return new Intl.DateTimeFormat('id-ID', {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-    }).format(date)
-}
-
-function truncateUrl(url: string, max = 56): string {
-    if (url.length <= max) return url
-    return `${url.slice(0, max)}...`
+function truncateUrl(url: string, max = 52): string {
+    return url.length <= max ? url : `${url.slice(0, max)}...`
 }
 </script>
 
 <template>
     <div class="space-y-6">
-        <!-- Info Status Koneksi Backend -->
-        <div
-            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 text-xs text-emerald-900"
-        >
-            <span v-if="isAuthenticated">
-                <strong>Terhubung ke Backend API:</strong> semua tautan disimpan di
-                PostgreSQL dan redirect berjalan lewat
-                <code class="rounded bg-emerald-100 px-1 py-0.5 font-mono text-[11px]">/s/{kode}</code>.
-            </span>
-            <span v-else>
-                <strong>Mode Guest (Terhubung ke API):</strong> pembuatan link, cek alias,
-                dan redirect
-                <code class="rounded bg-emerald-100 px-1 py-0.5 font-mono text-[11px]">/s/{kode}</code>
-                langsung ke PostgreSQL. Riwayat tamu hanya disimpan di browser ini.
-            </span>
-            <span
-                class="rounded-full border border-emerald-200 bg-white px-2 py-0.5 font-medium text-emerald-700"
+        <!-- Switcher: Perpendek vs Cek Link -->
+        <div class="flex flex-wrap items-center justify-between gap-3">
+            <div
+                role="tablist"
+                aria-label="Fitur URL Shortener"
+                class="inline-flex rounded-xl bg-slate-100 p-1"
             >
-                API Aktif
-            </span>
-        </div>
-
-        <!-- Info Kuota Guest (Maks. 5 Generate) -->
-        <div
-            v-if="!isAuthenticated"
-            class="space-y-2.5 rounded-xl border p-4"
-            :class="
-                isGuestLimitReached
-                    ? 'border-red-200 bg-red-50/70'
-                    : guestQuota.remaining === 1
-                      ? 'border-amber-200 bg-amber-50/70'
-                      : 'border-indigo-200 bg-indigo-50/60'
-            "
-        >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                    <p
-                        class="text-sm font-semibold"
-                        :class="
-                            isGuestLimitReached
-                                ? 'text-red-900'
-                                : guestQuota.remaining === 1
-                                  ? 'text-amber-900'
-                                  : 'text-indigo-950'
-                        "
-                    >
-                        Kuota Generate Guest
-                    </p>
-                    <p
-                        class="text-xs"
-                        :class="
-                            isGuestLimitReached
-                                ? 'text-red-700'
-                                : guestQuota.remaining === 1
-                                  ? 'text-amber-800'
-                                  : 'text-indigo-800'
-                        "
-                    >
-                        <template v-if="loadingGuestQuota">
-                            Memeriksa sisa kuota...
-                        </template>
-                        <template v-else-if="isGuestLimitReached">
-                            Batas 5/5 telah tercapai. Masuk atau daftar akun untuk
-                            membuat short URL tanpa batas.
-                        </template>
-                        <template v-else>
-                            Terpakai <strong>{{ guestQuota.used }}</strong> dari
-                            <strong>{{ guestQuota.limit }}</strong> — tersisa
-                            <strong>{{ guestQuota.remaining }}</strong> kali generate.
-                        </template>
-                    </p>
-                </div>
-
                 <button
-                    v-if="isGuestLimitReached"
                     type="button"
-                    class="cursor-pointer rounded-lg bg-primary px-3.5 py-2 text-xs font-medium text-white transition hover:bg-primary-hover"
-                    @click="emit('go-login')"
-                >
-                    Masuk / Daftar
-                </button>
-                <span
-                    v-else
-                    class="rounded-full border px-2.5 py-0.5 font-mono text-xs font-semibold"
+                    role="tab"
+                    :aria-selected="activeSubTab === 'create'"
+                    class="cursor-pointer rounded-lg px-4 py-1.5 text-sm font-medium transition"
                     :class="
-                        guestQuota.remaining === 1
-                            ? 'border-amber-300 bg-white text-amber-800'
-                            : 'border-indigo-200 bg-white text-indigo-700'
+                        activeSubTab === 'create'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-500 hover:text-slate-700'
                     "
+                    @click="activeSubTab = 'create'"
                 >
-                    {{ guestQuota.remaining }}/{{ guestQuota.limit }}
-                </span>
+                    Perpendek
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="activeSubTab === 'resolve'"
+                    class="cursor-pointer rounded-lg px-4 py-1.5 text-sm font-medium transition"
+                    :class="
+                        activeSubTab === 'resolve'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-500 hover:text-slate-700'
+                    "
+                    @click="activeSubTab = 'resolve'"
+                >
+                    Cek Link
+                </button>
             </div>
 
-            <div class="h-2 w-full overflow-hidden rounded-full bg-white/80">
-                <div
-                    class="h-full rounded-full transition-all duration-300"
+            <!-- Compact Guest Quota Pill -->
+            <div v-if="!isAuthenticated" class="flex items-center gap-2.5">
+                <span
+                    class="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium"
                     :class="
                         isGuestLimitReached
-                            ? 'bg-danger'
+                            ? 'border-red-200 bg-red-50 text-red-700'
                             : guestQuota.remaining === 1
-                              ? 'bg-amber-500'
-                              : 'bg-primary'
+                              ? 'border-amber-200 bg-amber-50 text-amber-800'
+                              : 'border-slate-200 bg-slate-50 text-slate-600'
                     "
-                    :style="{ width: `${guestQuotaPercent}%` }"
-                />
+                >
+                    <span
+                        class="h-1.5 w-1.5 rounded-full"
+                        :class="
+                            isGuestLimitReached
+                                ? 'bg-danger'
+                                : guestQuota.remaining === 1
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-500'
+                        "
+                        aria-hidden="true"
+                    />
+                    {{
+                        isGuestLimitReached
+                            ? 'Kuota habis (5/5)'
+                            : `Sisa ${guestQuota.remaining}/${guestQuota.limit} link gratis`
+                    }}
+                </span>
             </div>
         </div>
 
-        <!-- Form Utama URL Shortening -->
-        <form
-            class="space-y-5 rounded-xl border border-slate-200 bg-slate-50/60 p-4 sm:p-5"
-            novalidate
-            @submit.prevent="handleSubmit"
-        >
-            <div>
-                <h2 class="text-base font-semibold text-slate-900">
-                    Perpendek URL Baru
-                </h2>
-                <p class="mt-0.5 text-xs text-slate-500">
-                    Masukkan URL tujuan, lalu pilih generate short code otomatis atau
-                    custom alias.
-                </p>
-            </div>
+        <ResolveUrlPanel
+            v-if="activeSubTab === 'resolve'"
+            :initial-code="resolveTargetCode"
+            @redirected="handleResolveRedirected"
+        />
 
-            <!-- 1. Input Original URL + Validasi -->
-            <div>
-                <div class="mb-1.5 flex items-center justify-between gap-2">
-                    <label for="original-url-input" class="form-label mb-0">
-                        Original URL
-                    </label>
-                    <div class="flex items-center gap-2">
-                        <button
-                            type="button"
-                            class="cursor-pointer text-xs font-medium text-primary hover:text-primary-hover hover:underline"
-                            @click="handlePasteUrl"
-                        >
-                            Tempel
-                        </button>
-                        <button
-                            v-if="originalUrl"
-                            type="button"
-                            class="cursor-pointer text-xs font-medium text-slate-500 hover:text-slate-700 hover:underline"
-                            @click="clearOriginalUrl"
-                        >
-                            Bersihkan
-                        </button>
+        <template v-else>
+            <!-- Main Input Card -->
+            <form class="space-y-3" novalidate @submit.prevent="handleSubmit">
+                <div
+                    class="flex flex-col gap-2 rounded-2xl border bg-white p-2 shadow-sm transition focus-within:ring-4 sm:flex-row sm:items-center"
+                    :class="
+                        showUrlError
+                            ? 'border-red-400 focus-within:border-red-500 focus-within:ring-red-500/15'
+                            : 'border-slate-200 focus-within:border-primary focus-within:ring-primary/10'
+                    "
+                >
+                    <div class="flex min-w-0 flex-1 items-center gap-2.5 px-2.5">
+                        <svg class="h-5 w-5 shrink-0 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                        </svg>
+                        <input
+                            id="original-url-input"
+                            v-model="originalUrl"
+                            type="url"
+                            name="originalUrl"
+                            inputmode="url"
+                            autocomplete="url"
+                            placeholder="Tempel link panjang Anda di sini..."
+                            class="w-full min-w-0 bg-transparent py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none sm:text-base"
+                            :disabled="isGuestLimitReached"
+                            :aria-invalid="showUrlError"
+                            @blur="urlTouched = true"
+                            @input="clearFormFeedback"
+                        />
                     </div>
+
+                    <button
+                        type="submit"
+                        class="cursor-pointer rounded-xl bg-primary px-6 py-3 text-sm font-semibold text-white shadow-sm shadow-primary/25 transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-60"
+                        :disabled="submitting || isGuestLimitReached"
+                    >
+                        {{
+                            submitting
+                                ? 'Memproses...'
+                                : isGuestLimitReached
+                                  ? 'Batas Tercapai'
+                                  : 'Perpendek'
+                        }}
+                    </button>
                 </div>
 
-                <div class="relative">
-                    <input
-                        id="original-url-input"
-                        v-model="originalUrl"
-                        type="url"
-                        name="originalUrl"
-                        inputmode="url"
-                        autocomplete="url"
-                        placeholder="https://contoh.com/artikel/panduan-lengkap-url-shortener"
-                        class="form-input pr-10"
-                        :class="{
-                            'form-input-error': showUrlError,
-                            'border-emerald-500 focus:border-emerald-500 focus:ring-emerald-500/20':
-                                originalUrl.trim() && urlValidation.valid,
-                        }"
-                        :aria-invalid="showUrlError"
-                        @blur="urlTouched = true"
-                        @input="clearFormFeedback"
+                <!-- Slim Guest Quota Bar -->
+                <div
+                    v-if="!isAuthenticated && guestQuota.used > 0"
+                    class="h-1 w-full overflow-hidden rounded-full bg-slate-100"
+                >
+                    <div
+                        class="h-full rounded-full transition-all duration-300"
+                        :class="
+                            isGuestLimitReached
+                                ? 'bg-danger'
+                                : guestQuota.remaining === 1
+                                  ? 'bg-amber-500'
+                                  : 'bg-primary'
+                        "
+                        :style="{ width: `${guestQuotaPercent}%` }"
                     />
-
-                    <span
-                        v-if="originalUrl.trim() && urlValidation.valid"
-                        class="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-emerald-600"
-                        title="URL valid"
-                    >
-                        <svg
-                            class="h-4 w-4"
-                            viewBox="0 0 20 20"
-                            fill="currentColor"
-                            aria-hidden="true"
-                        >
-                            <path
-                                fill-rule="evenodd"
-                                d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z"
-                                clip-rule="evenodd"
-                            />
-                        </svg>
-                    </span>
-                    <span
-                        v-else-if="showUrlError"
-                        class="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-danger"
-                        title="URL tidak valid"
-                    >
-                        <svg
-                            class="h-4 w-4"
-                            viewBox="0 0 20 20"
-                            fill="currentColor"
-                            aria-hidden="true"
-                        >
-                            <path
-                                fill-rule="evenodd"
-                                d="M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-8-5a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5A.75.75 0 0 1 10 5Zm0 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"
-                                clip-rule="evenodd"
-                            />
-                        </svg>
-                    </span>
                 </div>
 
-                <p v-if="pasteHint" class="mt-1.5 text-xs text-slate-500">
-                    {{ pasteHint }}
-                </p>
-
-                <div
-                    v-else-if="originalUrl.trim() && urlValidation.valid"
-                    class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-700"
-                >
-                    <span class="font-medium">URL valid</span>
-                    <span class="text-slate-400">·</span>
-                    <span class="text-slate-600">
-                        Domain: <strong>{{ urlValidation.hostname }}</strong>
-                    </span>
-                    <span class="text-slate-400">·</span>
-                    <span class="uppercase text-slate-500">
-                        {{ urlValidation.protocol.replace(':', '') }}
-                    </span>
-                </div>
-
-                <div
-                    v-else-if="showUrlError"
-                    class="mt-1.5 flex flex-wrap items-center gap-2"
-                >
-                    <p class="form-error-text mt-0">
-                        {{ urlValidation.error }}
-                    </p>
+                <!-- Quick URL Feedback -->
+                <div v-if="showUrlError" class="flex flex-wrap items-center gap-2 px-1 text-xs">
+                    <span class="text-danger">{{ urlValidation.error }}</span>
                     <button
                         v-if="urlValidation.suggestion"
                         type="button"
-                        class="cursor-pointer rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-primary hover:bg-indigo-100"
+                        class="cursor-pointer rounded-full bg-indigo-50 px-2.5 py-0.5 font-medium text-primary hover:bg-indigo-100"
                         @click="applyUrlSuggestion(urlValidation.suggestion)"
                     >
                         Gunakan {{ urlValidation.suggestion }}
                     </button>
                 </div>
 
-                <p v-else class="mt-1.5 text-xs text-slate-500">
-                    Mendukung protokol <code class="font-mono">http://</code> dan
-                    <code class="font-mono">https://</code> (maks. 2.048 karakter).
-                </p>
-            </div>
-
-            <!-- 2. Pilihan Mode: Generate Short Code vs Custom Alias -->
-            <div class="space-y-3">
-                <span class="form-label mb-0">Mode Short Code</span>
-                <div
-                    role="tablist"
-                    aria-label="Pilih mode short code"
-                    class="grid grid-cols-2 rounded-xl bg-slate-200/70 p-1"
-                >
-                    <button
-                        type="button"
-                        role="tab"
-                        :aria-selected="mode === 'auto'"
-                        class="tab-btn"
-                        :class="
-                            mode === 'auto' ? 'tab-btn-active' : 'tab-btn-inactive'
-                        "
-                        @click="switchMode('auto')"
-                    >
-                        Generate Otomatis
-                    </button>
-                    <button
-                        type="button"
-                        role="tab"
-                        :aria-selected="mode === 'custom'"
-                        class="tab-btn"
-                        :class="
-                            mode === 'custom' ? 'tab-btn-active' : 'tab-btn-inactive'
-                        "
-                        @click="switchMode('custom')"
-                    >
-                        Custom Alias
-                    </button>
-                </div>
-
-                <!-- Mode Auto -->
-                <div
-                    v-if="mode === 'auto'"
-                    class="space-y-3 rounded-xl border border-slate-200 bg-surface p-3.5"
-                >
-                    <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
-                        <div class="min-w-0 flex-1">
-                            <p class="text-xs font-medium text-slate-500">
-                                Pratinjau Short Code (Base62 dari Server)
-                            </p>
-                            <div
-                                class="mt-1 flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"
-                            >
-                                <span class="truncate font-mono text-sm font-semibold text-slate-900">
-                                    {{ loadingPreview ? 'Membuat...' : previewCode }}
-                                </span>
-                                <button
-                                    type="button"
-                                    class="shrink-0 cursor-pointer rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-                                    :disabled="loadingPreview"
-                                    @click="regeneratePreviewCode"
-                                >
-                                    Acak Ulang
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="sm:w-36">
-                            <label
-                                for="code-length-select"
-                                class="block text-xs font-medium text-slate-500"
-                            >
-                                Panjang Kode
-                            </label>
-                            <select
-                                id="code-length-select"
-                                v-model.number="codeLength"
-                                class="form-input mt-1 py-2"
-                            >
-                                <option :value="5">5 karakter</option>
-                                <option :value="6">6 karakter</option>
-                                <option :value="7">7 karakter</option>
-                                <option :value="8">8 karakter</option>
-                                <option :value="10">10 karakter</option>
-                            </select>
-                        </div>
+                <!-- Compact Options Row: Auto vs Custom Alias -->
+                <div class="flex flex-wrap items-center justify-between gap-2 px-1 pt-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button
+                            type="button"
+                            class="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium transition"
+                            :class="
+                                !useCustomAlias
+                                    ? 'bg-indigo-50 text-primary'
+                                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                            "
+                            @click="toggleCustomAlias(false)"
+                        >
+                            Kode otomatis
+                        </button>
+                        <button
+                            type="button"
+                            class="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium transition"
+                            :class="
+                                useCustomAlias
+                                    ? 'bg-indigo-50 text-primary'
+                                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                            "
+                            @click="toggleCustomAlias(true)"
+                        >
+                            + Custom alias
+                        </button>
                     </div>
 
-                    <label
-                        class="flex cursor-pointer items-start gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2 text-xs text-slate-600"
-                    >
-                        <input
-                            v-model="simulateCollisions"
-                            type="checkbox"
-                            class="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-primary focus:ring-primary/30"
-                        />
-                        <span>
-                            <strong>Simulasi Collision Handling:</strong> uji mekanisme
-                            auto-retry backend (2 percobaan bentrok sebelum memakai kode
-                            unik). Nonaktif otomatis di production.
+                    <div v-if="!useCustomAlias" class="flex items-center gap-2 text-xs text-slate-500">
+                        <span class="font-mono font-medium text-slate-700">
+                            /s/{{ loadingPreview ? '...' : previewCode }}
                         </span>
-                    </label>
+                        <button
+                            type="button"
+                            class="cursor-pointer rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                            title="Acak ulang kode"
+                            @click="refreshPreviewCode"
+                        >
+                            <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                                <path d="M3 3v5h5" />
+                                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                                <path d="M16 16h5v5" />
+                            </svg>
+                        </button>
+                        <select
+                            v-model.number="codeLength"
+                            aria-label="Panjang kode"
+                            class="cursor-pointer rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-xs text-slate-600 focus:border-primary focus:outline-none"
+                        >
+                            <option :value="5">5</option>
+                            <option :value="6">6</option>
+                            <option :value="7">7</option>
+                            <option :value="8">8</option>
+                            <option :value="10">10</option>
+                        </select>
+                    </div>
                 </div>
 
-                <!-- Mode Custom Alias -->
-                <div
-                    v-else
-                    class="space-y-2.5 rounded-xl border border-slate-200 bg-surface p-3.5"
-                >
-                    <label
-                        for="custom-alias-input"
-                        class="block text-xs font-medium text-slate-600"
-                    >
-                        Custom Alias (dicek langsung ke PostgreSQL)
-                    </label>
+                <!-- Custom Alias Input (expandable) -->
+                <div v-if="useCustomAlias" class="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
                     <div
-                        class="flex items-stretch overflow-hidden rounded-lg border bg-surface focus-within:ring-2"
+                        class="flex items-stretch overflow-hidden rounded-lg border bg-white focus-within:ring-2"
                         :class="
-                            showAliasFeedback &&
-                            aliasCheckResult &&
-                            !aliasCheckResult.available
-                                ? 'border-red-500 focus-within:border-red-500 focus-within:ring-red-500/20'
-                                : showAliasFeedback &&
-                                    aliasCheckResult?.available
-                                  ? 'border-emerald-500 focus-within:border-emerald-500 focus-within:ring-emerald-500/20'
-                                  : 'border-slate-300 focus-within:border-primary focus-within:ring-primary/20'
+                            showAliasFeedback && aliasCheckResult && !aliasCheckResult.available
+                                ? 'border-red-400 focus-within:ring-red-500/15'
+                                : showAliasFeedback && aliasCheckResult?.available
+                                  ? 'border-emerald-400 focus-within:ring-emerald-500/15'
+                                  : 'border-slate-200 focus-within:border-primary focus-within:ring-primary/15'
                         "
                     >
-                        <span
-                            class="flex shrink-0 items-center border-r border-slate-200 bg-slate-100 px-3 text-xs text-slate-500 sm:text-sm"
-                        >
-                            {{ shortDomainPrefix }}
+                        <span class="flex shrink-0 items-center border-r border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-500">
+                            {{ shortHost }}/s/
                         </span>
                         <input
                             id="custom-alias-input"
                             v-model="customAlias"
                             type="text"
                             name="customAlias"
-                            placeholder="promo-spesial"
+                            placeholder="nama-link"
                             :maxlength="MAX_ALIAS_LENGTH"
-                            class="min-w-0 flex-1 bg-transparent px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
-                            :aria-invalid="
-                                showAliasFeedback &&
-                                Boolean(aliasCheckResult) &&
-                                !aliasCheckResult?.available
-                            "
+                            class="min-w-0 flex-1 bg-transparent px-3 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
                             @blur="aliasTouched = true"
                             @input="clearFormFeedback"
                         />
-                    </div>
-
-                    <div v-if="checkingAlias" class="text-xs text-slate-500">
-                        Memeriksa ketersediaan alias di database...
-                    </div>
-
-                    <div
-                        v-else-if="aliasCheckError"
-                        class="text-xs font-medium text-amber-700"
-                    >
-                        {{ aliasCheckError }}
-                    </div>
-
-                    <div
-                        v-else-if="showAliasFeedback && aliasCheckResult?.available"
-                        class="text-xs font-medium text-emerald-700"
-                    >
-                        Alias "{{ aliasCheckResult.alias }}" tersedia dan siap digunakan.
-                    </div>
-
-                    <div
-                        v-else-if="
-                            showAliasFeedback &&
-                            aliasCheckResult &&
-                            !aliasCheckResult.available
-                        "
-                        class="space-y-2"
-                    >
-                        <p
-                            class="text-xs font-medium"
-                            :class="
-                                aliasCheckResult.status === 'reserved'
-                                    ? 'text-amber-700'
-                                    : 'text-danger'
-                            "
+                        <span
+                            v-if="checkingAlias"
+                            class="flex items-center px-3 text-xs text-slate-400"
                         >
-                            {{ aliasCheckResult.error }}
-                        </p>
-
-                        <div
-                            v-if="
-                                aliasCheckResult.suggestions &&
-                                aliasCheckResult.suggestions.length > 0
-                            "
-                            class="flex flex-wrap items-center gap-1.5"
+                            ...
+                        </span>
+                        <span
+                            v-else-if="showAliasFeedback && aliasCheckResult?.available"
+                            class="flex items-center px-3 text-xs font-semibold text-emerald-600"
                         >
-                            <span class="text-xs text-slate-500">Saran tersedia:</span>
-                            <button
-                                v-for="suggestion in aliasCheckResult.suggestions"
-                                :key="suggestion"
-                                type="button"
-                                class="cursor-pointer rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 font-mono text-xs font-medium text-primary hover:bg-indigo-100"
-                                @click="applySuggestedAlias(suggestion)"
-                            >
-                                {{ suggestion }}
-                            </button>
-                        </div>
+                            Tersedia
+                        </span>
                     </div>
 
-                    <p v-else class="text-xs text-slate-500">
-                        {{ MIN_ALIAS_LENGTH }}–{{ MAX_ALIAS_LENGTH }} karakter: huruf,
-                        angka, <code class="font-mono">-</code>, atau
-                        <code class="font-mono">_</code>. Coba ketik
+                    <div
+                        v-if="showAliasFeedback && aliasCheckResult && !aliasCheckResult.available"
+                        class="flex flex-wrap items-center gap-2 text-xs"
+                    >
+                        <span class="text-danger">{{ aliasCheckResult.error }}</span>
+                        <button
+                            v-for="suggestion in aliasCheckResult.suggestions ?? []"
+                            :key="suggestion"
+                            type="button"
+                            class="cursor-pointer rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 font-mono font-medium text-primary hover:bg-indigo-50"
+                            @click="applySuggestedAlias(suggestion)"
+                        >
+                            {{ suggestion }}
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Limit Reached CTA -->
+                <div
+                    v-if="isGuestLimitReached"
+                    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-sm text-amber-900"
+                >
+                    <span>Daftar gratis untuk membuat tautan tanpa batas dan menyimpan riwayat.</span>
+                    <div class="flex items-center gap-2">
                         <button
                             type="button"
-                            class="cursor-pointer font-mono font-medium text-primary hover:underline"
-                            @click="applySuggestedAlias('admin')"
+                            class="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                            @click="emit('go-login')"
                         >
-                            admin
+                            Masuk
                         </button>
-                        untuk melihat deteksi alias tercadang.
-                    </p>
+                        <button
+                            type="button"
+                            class="cursor-pointer rounded-lg bg-primary px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-primary-hover"
+                            @click="emit('go-register')"
+                        >
+                            Daftar Gratis
+                        </button>
+                    </div>
                 </div>
 
-                <!-- Preview URL Akhir -->
+                <!-- Submit Error / Suggestions -->
                 <div
-                    class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs"
+                    v-else-if="formError"
+                    role="alert"
+                    class="flex flex-wrap items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700"
                 >
-                    <span class="text-slate-500">Pratinjau hasil:</span>
-                    <span class="break-all font-mono font-medium text-slate-800">
-                        {{ activePreviewUrl }}
-                    </span>
-                </div>
-            </div>
-
-            <!-- Alert Error / Collision pada Submit -->
-            <div
-                v-if="formError"
-                role="alert"
-                class="rounded-xl border px-4 py-3 text-sm"
-                :class="
-                    formCollision
-                        ? 'border-amber-200 bg-amber-50 text-amber-900'
-                        : 'border-red-200 bg-red-50 text-red-700'
-                "
-            >
-                <p class="font-medium">{{ formError }}</p>
-
-                <div
-                    v-if="formCollision && formSuggestions.length > 0"
-                    class="mt-2.5 flex flex-wrap items-center gap-2"
-                >
-                    <span class="text-xs text-amber-800">Pilih alternatif:</span>
+                    <span>{{ formError }}</span>
                     <button
                         v-for="suggestion in formSuggestions"
                         :key="suggestion"
                         type="button"
-                        class="cursor-pointer rounded-full border border-amber-300 bg-white px-2.5 py-1 font-mono text-xs font-medium text-amber-900 hover:bg-amber-100"
+                        class="cursor-pointer rounded-full border border-red-200 bg-white px-2.5 py-0.5 font-mono text-xs font-medium text-primary hover:bg-indigo-50"
                         @click="applySuggestedAlias(suggestion)"
                     >
                         {{ suggestion }}
                     </button>
-                    <button
-                        type="button"
-                        class="cursor-pointer text-xs font-medium text-primary underline hover:text-primary-hover"
-                        @click="switchToAutoFromCollision"
-                    >
-                        Gunakan Generate Otomatis
-                    </button>
                 </div>
-            </div>
+            </form>
 
-            <button
-                type="submit"
-                class="btn-primary"
-                :disabled="submitting || isGuestLimitReached"
+            <!-- Newly Created Result Card -->
+            <section
+                v-if="lastCreated"
+                role="status"
+                class="rounded-2xl border border-emerald-200/90 bg-gradient-to-br from-emerald-50 to-white p-4 shadow-sm sm:p-5"
             >
-                {{
-                    isGuestLimitReached
-                        ? `Batas Guest Tercapai (${guestQuota.used}/${guestQuota.limit})`
-                        : submitting
-                          ? 'Menyimpan ke Server...'
-                          : mode === 'custom'
-                            ? 'Buat Short URL dengan Custom Alias'
-                            : 'Generate Short URL'
-                }}
-            </button>
-        </form>
+                <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div class="min-w-0 space-y-1">
+                        <a
+                            :href="buildShortUrl(lastCreated.code)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="block break-all font-mono text-lg font-bold text-primary hover:underline"
+                            @click="handleShortLinkClick(lastCreated)"
+                        >
+                            {{ buildShortUrl(lastCreated.code) }}
+                        </a>
+                        <p class="truncate text-xs text-slate-500">
+                            {{ lastCreated.normalizedUrl }}
+                        </p>
+                    </div>
 
-        <!-- Hasil Short URL yang Baru Dibuat -->
-        <section
-            v-if="lastCreated"
-            role="status"
-            class="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 sm:p-5"
-        >
-            <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div class="min-w-0 space-y-1">
-                    <div class="flex flex-wrap items-center gap-2">
-                        <span class="text-xs font-semibold uppercase tracking-wide text-emerald-700">
-                            Berhasil Disimpan
-                        </span>
-                        <span
-                            class="rounded-full border px-2 py-0.5 text-[11px] font-medium"
-                            :class="
-                                lastCreated.mode === 'custom'
-                                    ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
-                                    : 'border-slate-200 bg-white text-slate-700'
-                            "
+                    <div class="flex shrink-0 items-center gap-2">
+                        <button
+                            type="button"
+                            class="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700"
+                            @click="copyShortUrl(lastCreated.code, `result-${lastCreated.id}`)"
                         >
-                            {{
-                                lastCreated.mode === 'custom'
-                                    ? 'Custom Alias'
-                                    : 'Auto-Generated'
-                            }}
-                        </span>
-                        <span
-                            v-if="lastCreated.collisionRetries > 0"
-                            class="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800"
+                            {{ copiedKey === `result-${lastCreated.id}` ? 'Tersalin!' : 'Salin' }}
+                        </button>
+                        <button
+                            type="button"
+                            class="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                            @click="openResolveForCode(lastCreated.code)"
                         >
-                            Collision diatasi ({{ lastCreated.collisionRetries }} retry)
+                            Cek
+                        </button>
+                        <a
+                            :href="buildShortUrl(lastCreated.code)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                            @click="handleShortLinkClick(lastCreated)"
+                        >
+                            Buka
+                        </a>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Links List (hidden cleanly when Guest has zero links yet) -->
+            <section
+                v-if="isAuthenticated || links.length > 0"
+                class="space-y-4 border-t border-slate-100 pt-6"
+            >
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-2.5">
+                        <h2 class="text-sm font-semibold text-slate-900">
+                            {{ isAuthenticated ? 'Tautan Anda' : 'Tautan Terbaru' }}
+                        </h2>
+                        <span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
+                            {{ stats.total }}
+                        </span>
+                        <span class="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700">
+                            {{ stats.clicks }} klik
                         </span>
                     </div>
 
-                    <p class="break-all font-mono text-base font-semibold text-emerald-950">
-                        {{ buildShortUrl(lastCreated.code) }}
-                    </p>
-                    <p class="break-all text-xs text-slate-600">
-                        Tujuan: {{ lastCreated.normalizedUrl }}
-                    </p>
-                </div>
-
-                <div class="flex shrink-0 items-center gap-2">
-                    <button
-                        type="button"
-                        class="cursor-pointer rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-emerald-700"
-                        @click="copyShortUrl(lastCreated.code, `result-${lastCreated.id}`)"
-                    >
-                        {{
-                            copiedKey === `result-${lastCreated.id}`
-                                ? 'Tersalin!'
-                                : 'Salin Link'
-                        }}
-                    </button>
-                    <a
-                        :href="buildShortUrl(lastCreated.code)"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="rounded-lg border border-emerald-300 bg-white px-3.5 py-2 text-xs font-medium text-emerald-800 transition hover:bg-emerald-100"
-                        @click="handleShortLinkClick(lastCreated)"
-                    >
-                        Tes Redirect
-                    </a>
-                </div>
-            </div>
-
-            <div
-                v-if="lastCreatedRetryLog.length > 0"
-                class="rounded-lg border border-amber-200 bg-amber-50/90 p-3 text-xs text-amber-900"
-            >
-                <p class="font-semibold">Log Collision Handling dari Server:</p>
-                <ul class="mt-1.5 space-y-1 font-mono text-[11px]">
-                    <li v-for="(entry, index) in lastCreatedRetryLog" :key="index">
-                        {{ entry }}
-                    </li>
-                </ul>
-            </div>
-        </section>
-
-        <!-- Ringkasan Statistik -->
-        <section class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div class="rounded-xl border border-slate-200 bg-surface p-3.5">
-                <p class="text-xs font-medium text-slate-500">Total Link</p>
-                <p class="mt-1 text-xl font-semibold text-slate-900">{{ stats.total }}</p>
-            </div>
-            <div class="rounded-xl border border-slate-200 bg-surface p-3.5">
-                <p class="text-xs font-medium text-slate-500">Auto-Generated</p>
-                <p class="mt-1 text-xl font-semibold text-slate-900">{{ stats.auto }}</p>
-            </div>
-            <div class="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5">
-                <p class="text-xs font-medium text-indigo-700">Custom Alias</p>
-                <p class="mt-1 text-xl font-semibold text-indigo-900">{{ stats.custom }}</p>
-            </div>
-            <div class="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5">
-                <p class="text-xs font-medium text-emerald-700">Total Klik</p>
-                <p class="mt-1 text-xl font-semibold text-emerald-900">{{ stats.clicks }}</p>
-            </div>
-        </section>
-
-        <!-- Daftar Shortened URLs -->
-        <section class="space-y-3">
-            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                    <h2 class="text-base font-semibold text-slate-900">
-                        {{ isAuthenticated ? 'Daftar Short URL' : 'Riwayat Guest Sesi Ini' }}
-                    </h2>
-                    <p class="text-xs text-slate-500">
-                        {{
-                            isAuthenticated
-                                ? 'Data diambil langsung dari PostgreSQL. Klik short link untuk menguji redirect /s/{kode}.'
-                                : 'Menampilkan link yang Anda buat sebagai tamu di browser ini (hapus hanya menghapus dari riwayat lokal).'
-                        }}
-                    </p>
-                </div>
-
-                <button
-                    v-if="isAuthenticated"
-                    type="button"
-                    class="btn-secondary sm:w-auto"
-                    :disabled="loadingLinks"
-                    @click="loadServerLinks"
-                >
-                    {{ loadingLinks ? 'Memuat...' : 'Muat Ulang' }}
-                </button>
-            </div>
-
-            <div v-if="listError" role="alert" class="alert alert-error mb-0">
-                {{ listError }}
-            </div>
-
-            <div
-                class="grid grid-cols-1 gap-3"
-                :class="isAdmin ? 'sm:grid-cols-4' : 'sm:grid-cols-3'"
-            >
-                <div class="sm:col-span-2">
-                    <label for="shortener-search" class="sr-only">Cari short URL</label>
-                    <input
-                        id="shortener-search"
-                        v-model="searchQuery"
-                        type="search"
-                        placeholder="Cari short code, alias, atau URL asli..."
-                        class="form-input"
-                    />
-                </div>
-                <div>
-                    <label for="shortener-mode-filter" class="sr-only">Filter mode</label>
-                    <select
-                        id="shortener-mode-filter"
-                        v-model="modeFilter"
-                        class="form-input"
-                    >
-                        <option value="">Semua Tipe</option>
-                        <option value="auto">Auto-Generated</option>
-                        <option value="custom">Custom Alias</option>
-                    </select>
-                </div>
-                <div v-if="isAdmin">
-                    <label for="shortener-scope-filter" class="sr-only">Cakupan data</label>
-                    <select
-                        id="shortener-scope-filter"
-                        v-model="adminScope"
-                        class="form-input"
-                    >
-                        <option value="">Link Saya</option>
-                        <option value="all">Semua Pengguna</option>
-                    </select>
-                </div>
-            </div>
-
-            <div class="overflow-x-auto rounded-xl border border-slate-200">
-                <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
-                    <thead class="bg-slate-50 text-xs font-medium text-slate-500">
-                        <tr>
-                            <th scope="col" class="px-4 py-3">Short Link</th>
-                            <th scope="col" class="px-4 py-3">Original URL</th>
-                            <th scope="col" class="px-4 py-3">Tipe</th>
-                            <th scope="col" class="px-4 py-3">Dibuat</th>
-                            <th scope="col" class="px-4 py-3 text-right">Aksi</th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-slate-200 bg-surface">
-                        <tr v-if="loadingLinks && filteredLinks.length === 0">
-                            <td
-                                colspan="5"
-                                class="px-4 py-8 text-center text-sm text-slate-500"
-                            >
-                                Memuat daftar short URL...
-                            </td>
-                        </tr>
-
-                        <tr v-else-if="filteredLinks.length === 0">
-                            <td
-                                colspan="5"
-                                class="px-4 py-8 text-center text-sm text-slate-500"
-                            >
-                                {{
-                                    !searchQuery && !modeFilter
-                                        ? 'Belum ada short URL. Buat tautan pertama Anda di atas.'
-                                        : 'Tidak ada tautan yang cocok dengan filter pencarian.'
-                                }}
-                            </td>
-                        </tr>
-
-                        <tr
-                            v-for="item in filteredLinks"
-                            :key="item.id"
-                            class="hover:bg-slate-50/70"
+                    <div class="flex flex-wrap items-center gap-2">
+                        <input
+                            v-if="isAuthenticated || links.length > 3"
+                            v-model="searchQuery"
+                            type="search"
+                            placeholder="Cari..."
+                            class="w-40 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-primary focus:outline-none sm:w-48"
+                        />
+                        <select
+                            v-if="isAuthenticated"
+                            v-model="modeFilter"
+                            aria-label="Filter tipe"
+                            class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 focus:border-primary focus:outline-none"
                         >
-                            <td class="px-4 py-3 align-top">
+                            <option value="">Semua</option>
+                            <option value="auto">Otomatis</option>
+                            <option value="custom">Custom</option>
+                        </select>
+                        <select
+                            v-if="isAdmin"
+                            v-model="adminScope"
+                            aria-label="Cakupan"
+                            class="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 focus:border-primary focus:outline-none"
+                        >
+                            <option value="">Milik saya</option>
+                            <option value="all">Semua user</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div v-if="listError" role="alert" class="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+                    {{ listError }}
+                </div>
+
+                <div v-if="loadingLinks && filteredLinks.length === 0" class="py-6 text-center text-sm text-slate-400">
+                    Memuat...
+                </div>
+
+                <div v-else-if="filteredLinks.length === 0" class="py-6 text-center text-sm text-slate-400">
+                    Belum ada tautan.
+                </div>
+
+                <ul v-else class="divide-y divide-slate-100 rounded-2xl border border-slate-200/80 bg-white">
+                    <li
+                        v-for="item in filteredLinks"
+                        :key="item.id"
+                        class="flex flex-col gap-2.5 px-4 py-3.5 transition hover:bg-slate-50/70 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                            <div class="flex flex-wrap items-center gap-2">
                                 <a
                                     :href="buildShortUrl(item.code)"
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    class="font-mono text-sm font-semibold text-primary hover:text-primary-hover hover:underline"
+                                    class="font-mono text-sm font-semibold text-primary hover:underline"
                                     @click="handleShortLinkClick(item)"
                                 >
                                     /s/{{ item.code }}
                                 </a>
-                                <div
-                                    v-if="item.collisionRetries > 0"
-                                    class="mt-1 inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                                <span
+                                    v-if="item.mode === 'custom'"
+                                    class="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700"
                                 >
-                                    {{ item.collisionRetries }} retry collision
-                                </div>
-                                <div
+                                    Custom
+                                </span>
+                                <span
                                     v-if="isAdmin && adminScope === 'all' && !item.userId"
-                                    class="mt-1 inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
+                                    class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-500"
                                 >
                                     Guest
-                                </div>
-                            </td>
-
-                            <td class="max-w-xs px-4 py-3 align-top">
-                                <a
-                                    :href="item.normalizedUrl"
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    :title="item.normalizedUrl"
-                                    class="block truncate text-xs text-slate-700 hover:text-primary hover:underline"
-                                >
-                                    {{ truncateUrl(item.normalizedUrl) }}
-                                </a>
-                                <span class="mt-0.5 block text-[11px] text-slate-400">
-                                    {{ item.clicks ?? 0 }} klik
                                 </span>
-                            </td>
+                                <LinkStatusBadge
+                                    v-if="item.lastLinkStatus"
+                                    compact
+                                    :status="item.lastLinkStatus"
+                                    :http-status="item.lastHttpStatus"
+                                    :response-time-ms="item.lastResponseTimeMs"
+                                    :checked-at="item.lastCheckedAt"
+                                    :error="item.lastStatusError"
+                                />
+                            </div>
+                            <p class="truncate text-xs text-slate-500" :title="item.normalizedUrl">
+                                {{ truncateUrl(item.normalizedUrl) }}
+                            </p>
+                        </div>
 
-                            <td class="px-4 py-3 align-top whitespace-nowrap">
-                                <span
-                                    class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium"
-                                    :class="
-                                        item.mode === 'custom'
-                                            ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
-                                            : 'border-slate-200 bg-slate-100 text-slate-700'
-                                    "
+                        <div class="flex shrink-0 items-center gap-3">
+                            <span class="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                                {{ item.clicks ?? 0 }} klik
+                            </span>
+
+                            <div v-if="confirmDeleteId === item.id" class="flex items-center gap-1.5">
+                                <button
+                                    type="button"
+                                    class="cursor-pointer rounded-md border border-slate-200 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                                    :disabled="deletingId === item.id"
+                                    @click="confirmDeleteId = null"
                                 >
-                                    {{ item.mode === 'custom' ? 'Custom' : 'Auto' }}
-                                </span>
-                            </td>
-
-                            <td class="px-4 py-3 align-top text-xs whitespace-nowrap text-slate-500">
-                                {{ formatDate(item.createdAt) }}
-                            </td>
-
-                            <td class="px-4 py-3 align-top text-right whitespace-nowrap">
-                                <div
-                                    v-if="confirmDeleteId === item.id"
-                                    class="inline-flex items-center gap-2"
+                                    Batal
+                                </button>
+                                <button
+                                    type="button"
+                                    class="cursor-pointer rounded-md bg-danger px-2 py-1 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                                    :disabled="deletingId === item.id"
+                                    @click="deleteLink(item.id)"
                                 >
-                                    <button
-                                        type="button"
-                                        class="cursor-pointer rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                                        :disabled="deletingId === item.id"
-                                        @click="confirmDeleteId = null"
-                                    >
-                                        Batal
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="cursor-pointer rounded-md bg-danger px-2 py-1 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-60"
-                                        :disabled="deletingId === item.id"
-                                        @click="deleteLink(item.id)"
-                                    >
-                                        {{
-                                            deletingId === item.id
-                                                ? 'Menghapus...'
-                                                : 'Ya, Hapus'
-                                        }}
-                                    </button>
-                                </div>
-                                <div v-else class="inline-flex items-center gap-3">
-                                    <button
-                                        type="button"
-                                        class="cursor-pointer text-xs font-medium text-primary hover:text-primary-hover hover:underline"
-                                        @click="copyShortUrl(item.code, item.id)"
-                                    >
-                                        {{ copiedKey === item.id ? 'Tersalin!' : 'Salin' }}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="cursor-pointer text-xs font-medium text-danger hover:underline"
-                                        @click="confirmDeleteId = item.id"
-                                    >
-                                        Hapus
-                                    </button>
-                                </div>
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-        </section>
+                                    Hapus
+                                </button>
+                            </div>
+
+                            <div v-else class="flex items-center gap-2.5 text-xs font-medium">
+                                <button
+                                    v-if="isAuthenticated"
+                                    type="button"
+                                    class="cursor-pointer text-emerald-700 hover:text-emerald-900 disabled:cursor-not-allowed disabled:opacity-60"
+                                    :disabled="validatingId === item.id"
+                                    @click="validateLink(item)"
+                                >
+                                    {{ validatingId === item.id ? 'Mengecek...' : 'Validasi' }}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="cursor-pointer text-slate-500 hover:text-slate-900"
+                                    @click="openResolveForCode(item.code)"
+                                >
+                                    Cek
+                                </button>
+                                <button
+                                    type="button"
+                                    class="cursor-pointer text-primary hover:text-primary-hover"
+                                    @click="copyShortUrl(item.code, item.id)"
+                                >
+                                    {{ copiedKey === item.id ? 'Tersalin!' : 'Salin' }}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="cursor-pointer text-slate-400 hover:text-danger"
+                                    @click="confirmDeleteId = item.id"
+                                >
+                                    Hapus
+                                </button>
+                            </div>
+                        </div>
+                    </li>
+                </ul>
+            </section>
+        </template>
     </div>
 </template>

@@ -184,8 +184,20 @@ func main() {
 		optionalAuth(http.HandlerFunc(shortenerHandler.Quota)),
 	)
 	mux.Handle(
+		"GET /api/urls/resolve/{code}",
+		optionalAuth(http.HandlerFunc(shortenerHandler.Resolve)),
+	)
+	mux.Handle(
+		"GET /api/urls/status/{code}",
+		optionalAuth(http.HandlerFunc(shortenerHandler.ValidateStatusByCode)),
+	)
+	mux.Handle(
 		"GET /api/urls",
 		requireAuth(http.HandlerFunc(shortenerHandler.List)),
+	)
+	mux.Handle(
+		"POST /api/urls/{id}/validate",
+		requireAuth(http.HandlerFunc(shortenerHandler.ValidateStatusByID)),
 	)
 	mux.Handle(
 		"DELETE /api/urls/{id}",

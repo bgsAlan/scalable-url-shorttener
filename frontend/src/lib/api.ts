@@ -243,6 +243,13 @@ export function deleteUserApi(userId: string): Promise<{ message: string }> {
 }
 
 export type ShortCodeMode = 'auto' | 'custom'
+export type LinkStatus =
+    | 'active'
+    | 'redirect'
+    | 'broken'
+    | 'timeout'
+    | 'unreachable'
+    | 'unsafe'
 
 export interface ShortUrlItem {
     id: string
@@ -253,6 +260,11 @@ export interface ShortUrlItem {
     mode: ShortCodeMode
     collisionRetries: number
     clicks: number
+    lastLinkStatus?: LinkStatus
+    lastHttpStatus?: number
+    lastCheckedAt?: string
+    lastStatusError?: string
+    lastResponseTimeMs?: number
     createdAt: string
     updatedAt: string
 }
@@ -355,4 +367,59 @@ export function deleteShortUrlApi(id: string): Promise<{ message: string }> {
 
 export function getGuestQuotaApi(): Promise<GuestQuota> {
     return request<GuestQuota>('/api/urls/quota')
+}
+
+export interface ResolveShortUrlApiResponse {
+    code: string
+    originalUrl: string
+    normalizedUrl: string
+    destinationHost: string
+    mode: ShortCodeMode
+    clicks: number
+    createdAt: string
+    redirectPath: string
+}
+
+export function resolveShortUrlApi(
+    code: string,
+): Promise<ResolveShortUrlApiResponse> {
+    return request<ResolveShortUrlApiResponse>(
+        `/api/urls/resolve/${encodeURIComponent(code.trim())}`,
+    )
+}
+
+export interface LinkStatusApiResponse {
+    id?: string
+    code: string
+    originalUrl: string
+    normalizedUrl: string
+    finalUrl?: string
+    status: LinkStatus
+    healthy: boolean
+    httpStatus?: number
+    redirected: boolean
+    redirectCount: number
+    responseTimeMs: number
+    methodUsed?: string
+    error?: string
+    checkedAt: string
+}
+
+export function checkLinkStatusByCodeApi(
+    code: string,
+): Promise<LinkStatusApiResponse> {
+    return request<LinkStatusApiResponse>(
+        `/api/urls/status/${encodeURIComponent(code.trim())}`,
+    )
+}
+
+export function validateLinkStatusByIdApi(
+    id: string,
+): Promise<LinkStatusApiResponse> {
+    return request<LinkStatusApiResponse>(
+        `/api/urls/${encodeURIComponent(id)}/validate`,
+        {
+            method: 'POST',
+        },
+    )
 }

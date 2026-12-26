@@ -14,10 +14,12 @@ import (
 type Repository interface {
 	Create(ctx context.Context, item ShortURL) (ShortURL, error)
 	ExistsByCode(ctx context.Context, code string) (bool, error)
+	FindByCode(ctx context.Context, code string) (ShortURL, error)
 	FindByID(ctx context.Context, id string) (ShortURL, error)
 	List(ctx context.Context, filter ListFilter) ([]ShortURL, URLSummary, error)
 	DeleteByID(ctx context.Context, id string) error
 	ResolveAndIncrementClicks(ctx context.Context, code string) (ShortURL, error)
+	UpdateLinkStatus(ctx context.Context, id string, status LinkStatusUpdate) (ShortURL, error)
 	SampleExistingCodes(ctx context.Context, limit int) ([]string, error)
 	GetGuestUsage(ctx context.Context, guestKey string) (int, error)
 	ConsumeGuestQuota(ctx context.Context, guestKey string, limit int) (int, error)
@@ -32,17 +34,51 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
+const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, created_at, updated_at`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanShortURL(scanner rowScanner) (ShortURL, error) {
+	var item ShortURL
+	var lastStatus *string
+	err := scanner.Scan(
+		&item.ID,
+		&item.UserID,
+		&item.Code,
+		&item.OriginalURL,
+		&item.NormalizedURL,
+		&item.Mode,
+		&item.CollisionRetries,
+		&item.Clicks,
+		&lastStatus,
+		&item.LastHTTPStatus,
+		&item.LastCheckedAt,
+		&item.LastStatusError,
+		&item.LastResponseTimeMs,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	if lastStatus != nil {
+		status := LinkStatus(*lastStatus)
+		item.LastLinkStatus = &status
+	}
+	return item, nil
+}
+
 func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortURL, error) {
 	const query = `
 		INSERT INTO short_urls (
 			user_id, code, original_url, normalized_url, mode, collision_retries
 		)
 		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, created_at, updated_at
-	`
+		RETURNING ` + shortURLSelectColumns
 
-	var created ShortURL
-	err := r.pool.QueryRow(
+	created, err := scanShortURL(r.pool.QueryRow(
 		ctx,
 		query,
 		item.UserID,
@@ -51,18 +87,7 @@ func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortUR
 		item.NormalizedURL,
 		string(item.Mode),
 		item.CollisionRetries,
-	).Scan(
-		&created.ID,
-		&created.UserID,
-		&created.Code,
-		&created.OriginalURL,
-		&created.NormalizedURL,
-		&created.Mode,
-		&created.CollisionRetries,
-		&created.Clicks,
-		&created.CreatedAt,
-		&created.UpdatedAt,
-	)
+	))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -83,25 +108,29 @@ func (r *PostgresRepository) ExistsByCode(ctx context.Context, code string) (boo
 	return exists, nil
 }
 
+func (r *PostgresRepository) FindByCode(ctx context.Context, code string) (ShortURL, error) {
+	const query = `
+		SELECT ` + shortURLSelectColumns + `
+		FROM short_urls
+		WHERE LOWER(code) = LOWER($1)
+	`
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("find short url by code: %w", err)
+	}
+	return item, nil
+}
+
 func (r *PostgresRepository) FindByID(ctx context.Context, id string) (ShortURL, error) {
 	const query = `
-		SELECT id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, created_at, updated_at
+		SELECT ` + shortURLSelectColumns + `
 		FROM short_urls
 		WHERE id = $1
 	`
-	var item ShortURL
-	err := r.pool.QueryRow(ctx, query, id).Scan(
-		&item.ID,
-		&item.UserID,
-		&item.Code,
-		&item.OriginalURL,
-		&item.NormalizedURL,
-		&item.Mode,
-		&item.CollisionRetries,
-		&item.Clicks,
-		&item.CreatedAt,
-		&item.UpdatedAt,
-	)
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, id))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
@@ -141,7 +170,7 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 	}
 
 	listQuery := `
-		SELECT id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, created_at, updated_at
+		SELECT ` + shortURLSelectColumns + `
 		FROM short_urls
 	` + whereClause + ` ORDER BY created_at DESC`
 
@@ -153,19 +182,8 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 
 	urls := make([]ShortURL, 0)
 	for rows.Next() {
-		var item ShortURL
-		if err := rows.Scan(
-			&item.ID,
-			&item.UserID,
-			&item.Code,
-			&item.OriginalURL,
-			&item.NormalizedURL,
-			&item.Mode,
-			&item.CollisionRetries,
-			&item.Clicks,
-			&item.CreatedAt,
-			&item.UpdatedAt,
-		); err != nil {
+		item, err := scanShortURL(rows)
+		if err != nil {
 			return nil, URLSummary{}, fmt.Errorf("scan short url: %w", err)
 		}
 		urls = append(urls, item)
@@ -223,26 +241,46 @@ func (r *PostgresRepository) ResolveAndIncrementClicks(ctx context.Context, code
 		SET clicks = clicks + 1,
 			updated_at = NOW()
 		WHERE LOWER(code) = LOWER($1)
-		RETURNING id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, created_at, updated_at
-	`
-	var item ShortURL
-	err := r.pool.QueryRow(ctx, query, strings.TrimSpace(code)).Scan(
-		&item.ID,
-		&item.UserID,
-		&item.Code,
-		&item.OriginalURL,
-		&item.NormalizedURL,
-		&item.Mode,
-		&item.CollisionRetries,
-		&item.Clicks,
-		&item.CreatedAt,
-		&item.UpdatedAt,
-	)
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("resolve short url: %w", err)
+	}
+	return item, nil
+}
+
+func (r *PostgresRepository) UpdateLinkStatus(ctx context.Context, id string, status LinkStatusUpdate) (ShortURL, error) {
+	const query = `
+		UPDATE short_urls
+		SET last_link_status = $2,
+			last_http_status = $3,
+			last_checked_at = $4,
+			last_status_error = $5,
+			last_response_time_ms = $6,
+			updated_at = NOW()
+		WHERE id = $1
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(
+		ctx,
+		query,
+		id,
+		string(status.Status),
+		status.HTTPStatus,
+		status.CheckedAt,
+		status.Error,
+		status.ResponseTimeMs,
+	))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("update link status: %w", err)
 	}
 	return item, nil
 }

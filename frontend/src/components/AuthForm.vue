@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import PasswordInput from "./PasswordInput.vue";
 
 export interface LoginPayload {
@@ -20,11 +20,13 @@ type AuthMode = "login" | "register";
 
 const props = withDefaults(
     defineProps<{
+        initialMode?: AuthMode;
         loading?: boolean;
         serverError?: string;
         serverSuccess?: string;
     }>(),
     {
+        initialMode: "login",
         loading: false,
         serverError: "",
         serverSuccess: "",
@@ -38,7 +40,15 @@ const emit = defineEmits<{
     "continue-guest": [];
 }>();
 
-const mode = ref<AuthMode>("login");
+const mode = ref<AuthMode>(props.initialMode);
+watch(
+    () => props.initialMode,
+    (next) => {
+        mode.value = next;
+        errorMessage.value = "";
+        successMessage.value = "";
+    },
+);
 const errorMessage = ref("");
 const successMessage = ref("");
 
@@ -139,8 +149,33 @@ function handleRegister() {
 </script>
 
 <template>
-    <main class="auth-page">
-        <section class="auth-card">
+    <main class="hero-canvas flex flex-col">
+        <header class="mx-auto flex w-full max-w-5xl items-center justify-between px-4 py-5 sm:px-6">
+            <button
+                type="button"
+                class="flex cursor-pointer items-center gap-2.5 text-left"
+                @click="emit('continue-guest')"
+            >
+                <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-white shadow-sm shadow-primary/30">
+                    <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                        <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                    </svg>
+                </span>
+                <span class="text-lg font-bold tracking-tight text-slate-900">Ringkas</span>
+            </button>
+
+            <button
+                type="button"
+                class="cursor-pointer rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition hover:bg-white/80 hover:text-slate-900"
+                @click="emit('continue-guest')"
+            >
+                ← Kembali
+            </button>
+        </header>
+
+        <div class="flex flex-1 items-center justify-center px-4 pb-12 pt-4">
+        <section class="auth-card rounded-3xl border-slate-200/80 shadow-xl shadow-slate-200/50">
             <header class="mb-6 text-center">
                 <h1 class="auth-title">
                     {{ mode === "login" ? "Masuk ke Akun" : "Buat Akun Baru" }}
@@ -377,16 +412,17 @@ function handleRegister() {
                 </p>
             </form>
 
-            <div class="mt-6 border-t border-slate-200 pt-4 text-center">
+            <div class="mt-6 border-t border-slate-200/80 pt-4 text-center">
                 <button
                     type="button"
-                    class="btn-secondary"
+                    class="cursor-pointer text-sm font-medium text-slate-500 transition hover:text-slate-800"
                     :disabled="loading"
                     @click="emit('continue-guest')"
                 >
-                    Coba URL Shortener sebagai Guest
+                    Lanjutkan tanpa akun
                 </button>
             </div>
         </section>
+        </div>
     </main>
 </template>

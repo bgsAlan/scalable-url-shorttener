@@ -324,46 +324,57 @@ async function handleDeleteAccount() {
 </script>
 
 <template>
-    <main class="auth-page">
-        <section
-            :class="
-                activeTab === 'access' || activeTab === 'shortener'
-                    ? 'access-card'
-                    : 'profile-card'
-            "
-        >
-            <header
-                class="mb-6 flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between"
-            >
-                <div class="flex items-center gap-3.5">
-                    <div
-                        class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-primary/10 text-base font-semibold text-primary"
-                        aria-hidden="true"
-                    >
-                        {{ initials }}
-                    </div>
-                    <div class="min-w-0">
-                        <div class="flex flex-wrap items-center gap-2">
-                            <h1 class="truncate text-xl font-semibold tracking-tight text-slate-900">
-                                {{ fullName }}
-                            </h1>
-                            <RoleBadge :role="user.role" />
-                        </div>
-                        <p class="truncate text-sm text-slate-500">
-                            @{{ user.username }} · {{ user.email }}
-                        </p>
-                    </div>
-                </div>
-
+    <div class="hero-canvas flex flex-col">
+        <header class="sticky top-0 z-20 border-b border-slate-200/70 bg-white/75 backdrop-blur-md">
+            <div class="mx-auto flex h-16 max-w-5xl items-center justify-between gap-4 px-4 sm:px-6">
                 <button
                     type="button"
-                    class="btn-secondary sm:w-auto"
-                    :disabled="isAnyBusy"
-                    @click="emit('logout')"
+                    class="flex cursor-pointer items-center gap-2.5"
+                    @click="switchTab('shortener')"
                 >
-                    {{ loggingOut ? 'Keluar...' : 'Keluar' }}
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-white shadow-sm shadow-primary/30">
+                        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                        </svg>
+                    </span>
+                    <span class="text-lg font-bold tracking-tight text-slate-900">Ringkas</span>
                 </button>
-            </header>
+
+                <div class="flex items-center gap-3">
+                    <button
+                        type="button"
+                        class="hidden cursor-pointer items-center gap-2 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50 sm:flex"
+                        @click="switchTab('profile')"
+                    >
+                        <span class="flex h-6 w-6 items-center justify-center rounded-full bg-primary/10 text-[11px] font-bold text-primary">
+                            {{ initials }}
+                        </span>
+                        <span class="max-w-32 truncate">{{ fullName }}</span>
+                        <RoleBadge :role="user.role" />
+                    </button>
+
+                    <button
+                        type="button"
+                        class="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60"
+                        :disabled="isAnyBusy"
+                        @click="emit('logout')"
+                    >
+                        {{ loggingOut ? 'Keluar...' : 'Keluar' }}
+                    </button>
+                </div>
+            </div>
+        </header>
+
+        <main class="mx-auto flex w-full flex-1 items-start justify-center px-4 py-8 sm:px-6 sm:py-10">
+        <section
+            class="card-elevated w-full p-5 sm:p-7"
+            :class="
+                activeTab === 'access' || activeTab === 'shortener'
+                    ? 'max-w-4xl'
+                    : 'max-w-xl'
+            "
+        >
 
             <div
                 role="tablist"
@@ -774,5 +785,6 @@ async function handleDeleteAccount() {
                 </div>
             </div>
         </section>
-    </main>
+        </main>
+    </div>
 </template>

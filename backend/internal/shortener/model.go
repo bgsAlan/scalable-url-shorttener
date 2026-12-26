@@ -15,31 +15,77 @@ const (
 	MaxURLLength        = 2048
 	MinAliasLength      = 3
 	MaxAliasLength      = 32
-	MaxCollisionRetries = 5
-	GuestGenerateLimit  = 5
+	MaxCollisionRetries  = 5
+	GuestGenerateLimit   = 5
+	DefaultStatusTimeout = 6 * time.Second
+	MaxStatusRedirects   = 5
+	StatusUserAgent      = "ScalableURLShortener-LinkChecker/1.0"
 )
 
 type Mode string
 
+type LinkStatus string
+
+const (
+	LinkStatusActive      LinkStatus = "active"
+	LinkStatusRedirect    LinkStatus = "redirect"
+	LinkStatusBroken      LinkStatus = "broken"
+	LinkStatusTimeout     LinkStatus = "timeout"
+	LinkStatusUnreachable LinkStatus = "unreachable"
+	LinkStatusUnsafe      LinkStatus = "unsafe"
+)
+
 var (
-	ErrNotFound         = errors.New("short URL tidak ditemukan")
-	ErrForbidden        = errors.New("anda tidak memiliki izin untuk mengelola short URL ini")
+	ErrNotFound          = errors.New("short URL tidak ditemukan")
+	ErrInvalidCode       = errors.New("format short code tidak valid")
+	ErrUnsafeTarget      = errors.New("URL tujuan tidak aman untuk diarahkan")
+	ErrForbidden         = errors.New("anda tidak memiliki izin untuk mengelola short URL ini")
 	ErrCodeTaken         = errors.New("short code atau alias sudah digunakan")
 	ErrCollisionExhaust  = errors.New("gagal menghasilkan short code unik setelah beberapa percobaan. Silakan coba lagi")
 	ErrGuestLimitReached = errors.New("batas generate untuk Guest telah tercapai (maksimal 5 kali). Silakan masuk atau daftar akun untuk membuat short URL tanpa batas")
 )
 
 type ShortURL struct {
-	ID               string    `json:"id"`
-	UserID           *string   `json:"userId,omitempty"`
-	Code             string    `json:"code"`
-	OriginalURL      string    `json:"originalUrl"`
-	NormalizedURL    string    `json:"normalizedUrl"`
-	Mode             Mode      `json:"mode"`
-	CollisionRetries int       `json:"collisionRetries"`
-	Clicks           int64     `json:"clicks"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
+	ID                 string      `json:"id"`
+	UserID             *string     `json:"userId,omitempty"`
+	Code               string      `json:"code"`
+	OriginalURL        string      `json:"originalUrl"`
+	NormalizedURL      string      `json:"normalizedUrl"`
+	Mode               Mode        `json:"mode"`
+	CollisionRetries   int         `json:"collisionRetries"`
+	Clicks             int64       `json:"clicks"`
+	LastLinkStatus     *LinkStatus `json:"lastLinkStatus,omitempty"`
+	LastHTTPStatus     *int        `json:"lastHttpStatus,omitempty"`
+	LastCheckedAt      *time.Time  `json:"lastCheckedAt,omitempty"`
+	LastStatusError    *string     `json:"lastStatusError,omitempty"`
+	LastResponseTimeMs *int        `json:"lastResponseTimeMs,omitempty"`
+	CreatedAt          time.Time   `json:"createdAt"`
+	UpdatedAt          time.Time   `json:"updatedAt"`
+}
+
+type LinkStatusUpdate struct {
+	Status         LinkStatus
+	HTTPStatus     *int
+	CheckedAt      time.Time
+	Error          *string
+	ResponseTimeMs int
+}
+
+type LinkStatusResponse struct {
+	ID             string     `json:"id,omitempty"`
+	Code           string     `json:"code"`
+	OriginalURL    string     `json:"originalUrl"`
+	NormalizedURL  string     `json:"normalizedUrl"`
+	FinalURL       string     `json:"finalUrl,omitempty"`
+	Status         LinkStatus `json:"status"`
+	Healthy        bool       `json:"healthy"`
+	HTTPStatus     *int       `json:"httpStatus,omitempty"`
+	Redirected     bool       `json:"redirected"`
+	RedirectCount  int        `json:"redirectCount"`
+	ResponseTimeMs int        `json:"responseTimeMs"`
+	MethodUsed     string     `json:"methodUsed,omitempty"`
+	Error          string     `json:"error,omitempty"`
+	CheckedAt      time.Time  `json:"checkedAt"`
 }
 
 type URLSummary struct {
@@ -83,6 +129,17 @@ type AliasCheckResponse struct {
 type GenerateCodeResponse struct {
 	Code   string `json:"code"`
 	Length int    `json:"length"`
+}
+
+type ResolveResponse struct {
+	Code            string    `json:"code"`
+	OriginalURL     string    `json:"originalUrl"`
+	NormalizedURL   string    `json:"normalizedUrl"`
+	DestinationHost string    `json:"destinationHost"`
+	Mode            Mode      `json:"mode"`
+	Clicks          int64     `json:"clicks"`
+	CreatedAt       time.Time `json:"createdAt"`
+	RedirectPath    string    `json:"redirectPath"`
 }
 
 type ListResponse struct {

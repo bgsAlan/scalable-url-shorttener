@@ -1,128 +1,70 @@
 <script setup lang="ts">
-import type { RoleDefinition } from '../lib/api'
-import RoleBadge from './RoleBadge.vue'
 import UrlShortenerPanel from './UrlShortenerPanel.vue'
-
-defineProps<{
-    roles: RoleDefinition[]
-    permissions: string[]
-}>()
 
 const emit = defineEmits<{
     'go-login': []
+    'go-register': []
 }>()
-
-const permissionLabels: Record<string, string> = {
-    'public:read': 'Melihat halaman & informasi publik',
-    'auth:access': 'Login dan registrasi akun baru',
-    'profile:read': 'Melihat detail profil pribadi',
-    'profile:write': 'Mengedit profil, ganti password, & hapus akun sendiri',
-    'admin:users:read': 'Melihat daftar & ringkasan semua pengguna',
-    'admin:users:manage': 'Mengubah role & menghapus akun pengguna lain',
-}
-
-function labelPermission(key: string): string {
-    return permissionLabels[key] ?? key
-}
 </script>
 
 <template>
-    <main class="auth-page">
-        <section class="access-card space-y-6">
-            <header
-                class="flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between"
-            >
-                <div class="space-y-1.5">
-                    <div class="flex flex-wrap items-center gap-2.5">
-                        <h1 class="text-2xl font-semibold tracking-tight text-slate-900">
-                            URL Shortener
-                        </h1>
-                        <RoleBadge role="guest" />
-                    </div>
-                    <p class="text-sm text-slate-500">
-                        Coba fitur perpendek URL sebagai tamu tanpa login. Masuk atau buat
-                        akun untuk fitur profil dan manajemen akses.
-                    </p>
-                </div>
+    <div class="hero-canvas flex flex-col">
+        <!-- Navbar -->
+        <header class="sticky top-0 z-20 border-b border-slate-200/70 bg-white/75 backdrop-blur-md">
+            <div class="mx-auto flex h-16 max-w-5xl items-center justify-between px-4 sm:px-6">
+                <a href="/" class="flex items-center gap-2.5">
+                    <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-white shadow-sm shadow-primary/30">
+                        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                        </svg>
+                    </span>
+                    <span class="text-lg font-bold tracking-tight text-slate-900">Ringkas</span>
+                </a>
 
-                <button
-                    type="button"
-                    class="btn-primary sm:w-auto"
-                    @click="emit('go-login')"
-                >
-                    Masuk / Daftar
-                </button>
-            </header>
-
-            <UrlShortenerPanel @go-login="emit('go-login')" />
-
-            <section
-                v-if="permissions.length > 0"
-                class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5"
-            >
-                <h2 class="text-sm font-semibold text-slate-900">
-                    Hak Akses Aktif Anda
-                </h2>
-                <ul class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <li
-                        v-for="perm in permissions"
-                        :key="perm"
-                        class="flex items-start gap-2 text-sm text-slate-700"
+                <nav class="flex items-center gap-2 sm:gap-3" aria-label="Autentikasi">
+                    <button
+                        type="button"
+                        class="cursor-pointer rounded-xl px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-900"
+                        @click="emit('go-login')"
                     >
-                        <span
-                            class="mt-1 inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-500"
-                            aria-hidden="true"
-                        />
-                        <span>{{ labelPermission(perm) }}</span>
-                    </li>
-                </ul>
+                        Masuk
+                    </button>
+                    <button
+                        type="button"
+                        class="cursor-pointer rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-white shadow-sm shadow-primary/25 transition hover:bg-primary-hover"
+                        @click="emit('go-register')"
+                    >
+                        Daftar
+                    </button>
+                </nav>
+            </div>
+        </header>
+
+        <!-- Hero & Main Shortener -->
+        <main class="mx-auto flex w-full max-w-4xl flex-1 flex-col px-4 pb-16 pt-12 sm:px-6 sm:pt-16">
+            <section class="mx-auto mb-8 max-w-2xl text-center sm:mb-10">
+                <h1 class="text-4xl font-extrabold tracking-tight text-slate-900 sm:text-5xl">
+                    Perpendek tautan dalam
+                    <span class="bg-gradient-to-r from-indigo-600 to-sky-500 bg-clip-text text-transparent">
+                        sekejap.
+                    </span>
+                </h1>
+                <p class="mt-3 text-base text-slate-600 sm:text-lg">
+                    Buat link pendek yang rapi, gunakan alias pilihan, dan cek tujuan sebelum membuka.
+                </p>
             </section>
 
-            <section v-if="roles.length > 0" class="space-y-3">
-                <div>
-                    <h2 class="text-base font-semibold text-slate-900">
-                        Perbandingan Level Akses
-                    </h2>
-                    <p class="text-sm text-slate-500">
-                        Ringkasan hak akses untuk Guest, User, dan Administrator.
-                    </p>
-                </div>
-
-                <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
-                    <article
-                        v-for="item in roles"
-                        :key="item.role"
-                        class="flex flex-col rounded-xl border p-4"
-                        :class="
-                            item.role === 'guest'
-                                ? 'border-slate-300 bg-slate-50'
-                                : 'border-slate-200 bg-surface'
-                        "
-                    >
-                        <div class="flex items-center justify-between gap-2">
-                            <RoleBadge :role="item.role" />
-                            <span
-                                v-if="item.role === 'guest'"
-                                class="text-xs font-medium text-slate-500"
-                            >
-                                Aktif saat ini
-                            </span>
-                        </div>
-                        <p class="mt-2.5 text-xs leading-relaxed text-slate-600">
-                            {{ item.description }}
-                        </p>
-                        <ul class="mt-3 space-y-1.5 border-t border-slate-200/80 pt-3">
-                            <li
-                                v-for="perm in item.permissions"
-                                :key="perm"
-                                class="text-xs text-slate-700"
-                            >
-                                • {{ labelPermission(perm) }}
-                            </li>
-                        </ul>
-                    </article>
-                </div>
+            <section class="card-elevated p-4 sm:p-7">
+                <UrlShortenerPanel
+                    @go-login="emit('go-login')"
+                    @go-register="emit('go-register')"
+                />
             </section>
-        </section>
-    </main>
+        </main>
+
+        <footer class="border-t border-slate-200/70 bg-white/50 py-5 text-center text-xs text-slate-500">
+            Ringkas — URL Shortener cepat & aman.
+        </footer>
+    </div>
 </template>

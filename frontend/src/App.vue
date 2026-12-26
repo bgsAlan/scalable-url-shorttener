@@ -12,14 +12,13 @@ import {
     loginApi,
     logoutApi,
     registerApi,
-    type RoleDefinition,
     type User,
 } from './lib/api'
 
+type AuthScreen = null | 'login' | 'register'
+
 const currentUser = ref<User | null>(null)
-const guestMode = ref(false)
-const guestRoles = ref<RoleDefinition[]>([])
-const guestPermissions = ref<string[]>([])
+const authScreen = ref<AuthScreen>(null)
 const checkingSession = ref(true)
 const loading = ref(false)
 const serverError = ref('')
@@ -30,14 +29,12 @@ function clearStatus() {
     serverSuccess.value = ''
 }
 
-async function loadAccessOverview() {
+async function loadSession() {
     try {
         const res = await getAccessOverviewApi()
-        guestRoles.value = res.roles
-        guestPermissions.value = res.permissions
         if (res.authenticated && res.user) {
             currentUser.value = res.user
-            guestMode.value = false
+            authScreen.value = null
         } else {
             currentUser.value = null
         }
@@ -49,7 +46,7 @@ async function loadAccessOverview() {
 }
 
 onMounted(() => {
-    void loadAccessOverview()
+    void loadSession()
 })
 
 async function onLogin(payload: LoginPayload) {
@@ -58,7 +55,7 @@ async function onLogin(payload: LoginPayload) {
     try {
         const res = await loginApi(payload)
         currentUser.value = res.user
-        guestMode.value = false
+        authScreen.value = null
         serverSuccess.value = res.message
     } catch (err) {
         serverError.value =
@@ -76,7 +73,7 @@ async function onRegister(payload: RegisterPayload) {
     try {
         const res = await registerApi(payload)
         currentUser.value = res.user
-        guestMode.value = false
+        authScreen.value = null
         serverSuccess.value = res.message
     } catch (err) {
         serverError.value =
@@ -96,24 +93,21 @@ async function onLogout() {
         // Tetap hapus sesi lokal agar pengguna bisa login ulang
     } finally {
         currentUser.value = null
-        guestMode.value = false
+        authScreen.value = null
         clearStatus()
         loading.value = false
-        await loadAccessOverview()
+        await loadSession()
     }
 }
 
-function onContinueGuest() {
+function openAuth(mode: 'login' | 'register') {
     clearStatus()
-    guestMode.value = true
-    if (guestRoles.value.length === 0) {
-        void loadAccessOverview()
-    }
+    authScreen.value = mode
 }
 
-function onGoLoginFromGuest() {
+function closeAuth() {
     clearStatus()
-    guestMode.value = false
+    authScreen.value = null
 }
 
 function onProfileUpdated(user: User) {
@@ -122,16 +116,19 @@ function onProfileUpdated(user: User) {
 
 function onAccountDeleted(message: string) {
     currentUser.value = null
-    guestMode.value = false
+    authScreen.value = 'login'
     clearStatus()
     serverSuccess.value = message
-    void loadAccessOverview()
+    void loadSession()
 }
 </script>
 
 <template>
-    <main v-if="checkingSession" class="auth-page">
-        <p class="text-sm text-slate-500">Memeriksa sesi...</p>
+    <main v-if="checkingSession" class="hero-canvas flex items-center justify-center px-4">
+        <div class="flex items-center gap-2.5 text-sm text-slate-500">
+            <span class="h-4 w-4 animate-spin rounded-full border-2 border-primary/30 border-t-primary" />
+            <span>Memuat...</span>
+        </div>
     </main>
 
     <ProfileView
@@ -143,21 +140,21 @@ function onAccountDeleted(message: string) {
         @logout="onLogout"
     />
 
-    <GuestView
-        v-else-if="guestMode"
-        :roles="guestRoles"
-        :permissions="guestPermissions"
-        @go-login="onGoLoginFromGuest"
-    />
-
     <AuthForm
-        v-else
+        v-else-if="authScreen"
+        :initial-mode="authScreen"
         :loading="loading"
         :server-error="serverError"
         :server-success="serverSuccess"
         @login="onLogin"
         @register="onRegister"
         @clear-status="clearStatus"
-        @continue-guest="onContinueGuest"
+        @continue-guest="closeAuth"
+    />
+
+    <GuestView
+        v-else
+        @go-login="openAuth('login')"
+        @go-register="openAuth('register')"
     />
 </template>

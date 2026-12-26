@@ -51,6 +51,7 @@ var (
 
 type Service struct {
 	repo            Repository
+	checker         LinkChecker
 	allowSimulation bool
 	selfHosts       map[string]struct{}
 }
@@ -58,8 +59,15 @@ type Service struct {
 func NewService(repo Repository, allowSimulation bool) *Service {
 	return &Service{
 		repo:            repo,
+		checker:         NewHTTPLinkChecker(DefaultStatusTimeout),
 		allowSimulation: allowSimulation,
 		selfHosts:       make(map[string]struct{}),
+	}
+}
+
+func (s *Service) SetLinkChecker(checker LinkChecker) {
+	if checker != nil {
+		s.checker = checker
 	}
 }
 
@@ -713,10 +721,141 @@ func (s *Service) Delete(ctx context.Context, actorID string, actorRole auth.Rol
 	return s.repo.DeleteByID(ctx, trimmedID)
 }
 
+func parseSafeTarget(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, ErrUnsafeTarget
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, ErrUnsafeTarget
+	}
+	if !hasValidHostname(parsed.Hostname()) {
+		return nil, ErrUnsafeTarget
+	}
+	return parsed, nil
+}
+
+// ResolveByCode performs a read-only lookup for a short URL without incrementing clicks.
+func (s *Service) ResolveByCode(ctx context.Context, code string) (ResolveResponse, error) {
+	normalized, formatErr := validateAliasFormat(code)
+	if normalized == "" || formatErr != "" {
+		return ResolveResponse{}, ErrInvalidCode
+	}
+
+	item, err := s.repo.FindByCode(ctx, normalized)
+	if err != nil {
+		return ResolveResponse{}, err
+	}
+
+	parsedTarget, err := parseSafeTarget(item.NormalizedURL)
+	if err != nil {
+		return ResolveResponse{}, err
+	}
+
+	return ResolveResponse{
+		Code:            item.Code,
+		OriginalURL:     item.OriginalURL,
+		NormalizedURL:   parsedTarget.String(),
+		DestinationHost: parsedTarget.Hostname(),
+		Mode:            item.Mode,
+		Clicks:          item.Clicks,
+		CreatedAt:       item.CreatedAt,
+		RedirectPath:    "/s/" + item.Code,
+	}, nil
+}
+
 func (s *Service) ResolveForRedirect(ctx context.Context, code string) (ShortURL, error) {
-	trimmed := strings.TrimSpace(code)
-	if trimmed == "" || len(trimmed) > MaxAliasLength {
+	normalized, formatErr := validateAliasFormat(code)
+	if normalized == "" || formatErr != "" {
 		return ShortURL{}, ErrNotFound
 	}
-	return s.repo.ResolveAndIncrementClicks(ctx, trimmed)
+
+	item, err := s.repo.ResolveAndIncrementClicks(ctx, normalized)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	parsedTarget, err := parseSafeTarget(item.NormalizedURL)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	item.NormalizedURL = parsedTarget.String()
+	return item, nil
+}
+
+// ValidateLinkStatusByCode checks the live HTTP status of a short URL's destination without incrementing clicks or mutating DB state.
+func (s *Service) ValidateLinkStatusByCode(ctx context.Context, code string) (LinkStatusResponse, error) {
+	normalized, formatErr := validateAliasFormat(code)
+	if normalized == "" || formatErr != "" {
+		return LinkStatusResponse{}, ErrInvalidCode
+	}
+
+	item, err := s.repo.FindByCode(ctx, normalized)
+	if err != nil {
+		return LinkStatusResponse{}, err
+	}
+
+	result := s.checker.Check(ctx, item.NormalizedURL)
+	return buildLinkStatusResponse(item, result, false), nil
+}
+
+// ValidateLinkStatusByID checks the live HTTP status of a saved short URL (owner or admin) and persists the latest result.
+func (s *Service) ValidateLinkStatusByID(ctx context.Context, actorID string, actorRole auth.Role, targetID string) (LinkStatusResponse, error) {
+	trimmedID := strings.TrimSpace(targetID)
+	if trimmedID == "" {
+		return LinkStatusResponse{}, ErrNotFound
+	}
+
+	item, err := s.repo.FindByID(ctx, trimmedID)
+	if err != nil {
+		return LinkStatusResponse{}, err
+	}
+
+	if actorRole != auth.RoleAdmin {
+		if item.UserID == nil || *item.UserID != actorID {
+			return LinkStatusResponse{}, ErrForbidden
+		}
+	}
+
+	result := s.checker.Check(ctx, item.NormalizedURL)
+
+	var errPtr *string
+	if result.Error != "" {
+		errCopy := result.Error
+		errPtr = &errCopy
+	}
+	if _, err := s.repo.UpdateLinkStatus(ctx, item.ID, LinkStatusUpdate{
+		Status:         result.Status,
+		HTTPStatus:     result.HTTPStatus,
+		CheckedAt:      result.CheckedAt,
+		Error:          errPtr,
+		ResponseTimeMs: result.ResponseTimeMs,
+	}); err != nil {
+		return LinkStatusResponse{}, err
+	}
+
+	return buildLinkStatusResponse(item, result, true), nil
+}
+
+func buildLinkStatusResponse(item ShortURL, result LinkStatusResult, includeID bool) LinkStatusResponse {
+	resp := LinkStatusResponse{
+		Code:           item.Code,
+		OriginalURL:    item.OriginalURL,
+		NormalizedURL:  item.NormalizedURL,
+		FinalURL:       result.FinalURL,
+		Status:         result.Status,
+		Healthy:        result.Healthy,
+		HTTPStatus:     result.HTTPStatus,
+		Redirected:     result.Redirected,
+		RedirectCount:  result.RedirectCount,
+		ResponseTimeMs: result.ResponseTimeMs,
+		MethodUsed:     result.MethodUsed,
+		Error:          result.Error,
+		CheckedAt:      result.CheckedAt,
+	}
+	if includeID {
+		resp.ID = item.ID
+	}
+	return resp
 }

@@ -148,6 +148,49 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) Resolve(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	resp, err := h.service.ResolveByCode(r.Context(), code)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) ValidateStatusByCode(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	resp, err := h.service.ValidateLinkStatusByCode(r.Context(), code)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) ValidateStatusByID(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+	targetID := r.PathValue("id")
+
+	resp, err := h.service.ValidateLinkStatusByID(r.Context(), actorID, actorRole, targetID)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
 func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 	code := r.PathValue("code")
 	item, err := h.service.ResolveForRedirect(r.Context(), code)
@@ -156,12 +199,17 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
 			return
 		}
+		if errors.Is(err, ErrUnsafeTarget) {
+			httpx.WriteError(w, http.StatusUnprocessableEntity, ErrUnsafeTarget.Error())
+			return
+		}
 		h.logger.Error("short url redirect error", "code", code, "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "Terjadi kesalahan pada server.")
 		return
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer-when-downgrade")
 	http.Redirect(w, r, item.NormalizedURL, http.StatusFound)
 }
 
@@ -187,6 +235,10 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 			Suggestions: collisionErr.Suggestions,
 			RetryLog:    collisionErr.RetryLog,
 		})
+	case errors.Is(err, ErrInvalidCode):
+		httpx.WriteError(w, http.StatusBadRequest, ErrInvalidCode.Error())
+	case errors.Is(err, ErrUnsafeTarget):
+		httpx.WriteError(w, http.StatusUnprocessableEntity, ErrUnsafeTarget.Error())
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
 	case errors.Is(err, ErrForbidden):

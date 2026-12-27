@@ -24,6 +24,7 @@ type Repository interface {
 	UpdateLinkStatus(ctx context.Context, id string, status LinkStatusUpdate) (ShortURL, error)
 	UpdateExpiration(ctx context.Context, id string, expiresAt *time.Time) (ShortURL, error)
 	UpdatePassword(ctx context.Context, id string, passwordHash *string) (ShortURL, error)
+	UpdateRedirectCode(ctx context.Context, id string, redirectCode int) (ShortURL, error)
 	SampleExistingCodes(ctx context.Context, limit int) ([]string, error)
 	GetGuestUsage(ctx context.Context, guestKey string) (int, error)
 	ConsumeGuestQuota(ctx context.Context, guestKey string, limit int) (int, error)
@@ -38,7 +39,7 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
-const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, password_hash, created_at, updated_at`
+const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, password_hash, redirect_code, last_accessed_at, created_at, updated_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -63,6 +64,8 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 		&item.LastResponseTimeMs,
 		&item.ExpiresAt,
 		&item.PasswordHash,
+		&item.RedirectCode,
+		&item.LastAccessedAt,
 		&item.CreatedAt,
 		&item.UpdatedAt,
 	)
@@ -78,11 +81,15 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 }
 
 func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortURL, error) {
+	redirectCode := item.RedirectCode
+	if redirectCode == 0 {
+		redirectCode = DefaultRedirectCode
+	}
 	const query = `
 		INSERT INTO short_urls (
-			user_id, code, original_url, normalized_url, mode, collision_retries, expires_at, password_hash
+			user_id, code, original_url, normalized_url, mode, collision_retries, expires_at, password_hash, redirect_code
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING ` + shortURLSelectColumns
 
 	created, err := scanShortURL(r.pool.QueryRow(
@@ -96,6 +103,7 @@ func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortUR
 		item.CollisionRetries,
 		item.ExpiresAt,
 		item.PasswordHash,
+		redirectCode,
 	))
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -248,7 +256,8 @@ func (r *PostgresRepository) ResolveAndIncrementClicks(ctx context.Context, code
 	const query = `
 		UPDATE short_urls
 		SET clicks = clicks + 1,
-			updated_at = NOW()
+			updated_at = NOW(),
+			last_accessed_at = NOW()
 		WHERE LOWER(code) = LOWER($1)
 			AND (expires_at IS NULL OR expires_at > NOW())
 			AND password_hash IS NULL
@@ -268,7 +277,8 @@ func (r *PostgresRepository) IncrementClicksIfNotExpired(ctx context.Context, co
 	const query = `
 		UPDATE short_urls
 		SET clicks = clicks + 1,
-			updated_at = NOW()
+			updated_at = NOW(),
+			last_accessed_at = NOW()
 		WHERE LOWER(code) = LOWER($1)
 			AND (expires_at IS NULL OR expires_at > NOW())
 		RETURNING ` + shortURLSelectColumns
@@ -349,6 +359,25 @@ func (r *PostgresRepository) UpdatePassword(ctx context.Context, id string, pass
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("update password: %w", err)
+	}
+	return item, nil
+}
+
+func (r *PostgresRepository) UpdateRedirectCode(ctx context.Context, id string, redirectCode int) (ShortURL, error) {
+	const query = `
+		UPDATE short_urls
+		SET redirect_code = $2,
+			updated_at = NOW()
+		WHERE id = $1
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, id, redirectCode))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("update redirect code: %w", err)
 	}
 	return item, nil
 }

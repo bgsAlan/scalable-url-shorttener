@@ -1,4 +1,4 @@
-import type { ShortCodeMode, ShortUrlItem } from './api'
+import type { RedirectCode, ShortCodeMode, ShortUrlItem } from './api'
 
 export interface UrlValidationResult {
     valid: boolean
@@ -25,6 +25,150 @@ export const MAX_CODE_LENGTH = 10
 export const MAX_URL_LENGTH = 2048
 export const MIN_ALIAS_LENGTH = 3
 export const MAX_ALIAS_LENGTH = 32
+export const MIN_EXPIRATION_MS = 60 * 1000
+export const MAX_EXPIRATION_MS = 365 * 24 * 60 * 60 * 1000
+export const MIN_LINK_PASSWORD_LENGTH = 4
+export const MAX_LINK_PASSWORD_LENGTH = 72
+export const DEFAULT_REDIRECT_CODE: RedirectCode = 302
+
+export const REDIRECT_CODE_OPTIONS: Array<{
+    value: RedirectCode
+    label: string
+    description: string
+}> = [
+    {
+        value: 301,
+        label: '301 Permanen',
+        description: 'Redirect permanen (di-cache 60 detik), cocok untuk SEO.',
+    },
+    {
+        value: 302,
+        label: '302 Standar',
+        description: 'Redirect sementara tanpa cache (default).',
+    },
+    {
+        value: 307,
+        label: '307 Sementara',
+        description: 'Redirect sementara tanpa cache dengan method HTTP tetap.',
+    },
+]
+
+export function formatLastAccessed(iso?: string | null): string {
+    if (!iso) return ''
+    const date = new Date(iso)
+    if (Number.isNaN(date.getTime())) return ''
+    return date.toLocaleString('id-ID', {
+        dateStyle: 'short',
+        timeStyle: 'short',
+    })
+}
+
+export function validateLinkPasswordInput(raw: string): {
+    valid: boolean
+    value: string | null
+    error: string
+} {
+    const trimmed = raw.trim()
+    if (!trimmed) {
+        return { valid: true, value: null, error: '' }
+    }
+
+    const byteLength = new TextEncoder().encode(trimmed).length
+    if (byteLength < MIN_LINK_PASSWORD_LENGTH) {
+        return {
+            valid: false,
+            value: null,
+            error: `Password minimal ${MIN_LINK_PASSWORD_LENGTH} karakter.`,
+        }
+    }
+    if (byteLength > MAX_LINK_PASSWORD_LENGTH) {
+        return {
+            valid: false,
+            value: null,
+            error: `Password maksimal ${MAX_LINK_PASSWORD_LENGTH} byte.`,
+        }
+    }
+
+    return { valid: true, value: trimmed, error: '' }
+}
+
+export function toRfc3339Utc(date: Date): string {
+    return date.toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
+
+export function isLinkExpired(
+    expiresAt?: string | null,
+    now = new Date(),
+): boolean {
+    if (!expiresAt) return false
+    const ts = Date.parse(expiresAt)
+    if (Number.isNaN(ts)) return false
+    return now.getTime() >= ts
+}
+
+export function formatExpirationDate(expiresAt?: string | null): string {
+    if (!expiresAt) return 'Permanen'
+    const date = new Date(expiresAt)
+    if (Number.isNaN(date.getTime())) return 'Permanen'
+    return date.toLocaleString('id-ID', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+    })
+}
+
+export function toDatetimeLocalValue(iso?: string | null): string {
+    if (!iso) return ''
+    const date = new Date(iso)
+    if (Number.isNaN(date.getTime())) return ''
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+export function validateExpirationInput(localValue: string): {
+    valid: boolean
+    iso: string | null
+    error: string
+} {
+    const trimmed = localValue.trim()
+    if (!trimmed) {
+        return { valid: true, iso: null, error: '' }
+    }
+
+    const parsed = new Date(trimmed)
+    if (Number.isNaN(parsed.getTime())) {
+        return {
+            valid: false,
+            iso: null,
+            error: 'Format waktu kedaluwarsa tidak valid.',
+        }
+    }
+
+    const nowMs = Date.now()
+    const diffMs = parsed.getTime() - nowMs
+    if (diffMs <= 0) {
+        return {
+            valid: false,
+            iso: null,
+            error: 'Waktu kedaluwarsa harus di masa depan.',
+        }
+    }
+    if (diffMs < MIN_EXPIRATION_MS) {
+        return {
+            valid: false,
+            iso: null,
+            error: 'Waktu kedaluwarsa minimal 1 menit dari sekarang.',
+        }
+    }
+    if (diffMs > MAX_EXPIRATION_MS) {
+        return {
+            valid: false,
+            iso: null,
+            error: 'Waktu kedaluwarsa maksimal 365 hari dari sekarang.',
+        }
+    }
+
+    return { valid: true, iso: toRfc3339Utc(parsed), error: '' }
+}
 
 const ALIAS_PATTERN = /^[a-zA-Z0-9_-]+$/
 const EDGE_HYPHEN_UNDERSCORE = /^[-_]|[-_]$/

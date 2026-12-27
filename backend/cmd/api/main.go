@@ -208,6 +208,10 @@ func main() {
 		requireAuth(http.HandlerFunc(shortenerHandler.UpdatePassword)),
 	)
 	mux.Handle(
+		"PUT /api/urls/{id}/redirect-code",
+		requireAuth(http.HandlerFunc(shortenerHandler.UpdateRedirectCode)),
+	)
+	mux.Handle(
 		"POST /api/urls/unlock/{code}",
 		optionalAuth(http.HandlerFunc(shortenerHandler.Unlock)),
 	)

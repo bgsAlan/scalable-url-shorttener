@@ -45,6 +45,9 @@ func newMemoryRepo(seed ...ShortURL) *memoryRepo {
 		if s.UpdatedAt.IsZero() {
 			s.UpdatedAt = s.CreatedAt
 		}
+		if s.RedirectCode == 0 {
+			s.RedirectCode = DefaultRedirectCode
+		}
 		s.HasPassword = s.PasswordHash != nil && *s.PasswordHash != ""
 		m.items[s.ID] = s
 		m.byCode[strings.ToLower(s.Code)] = s.ID
@@ -66,6 +69,9 @@ func (m *memoryRepo) Create(_ context.Context, item ShortURL) (ShortURL, error) 
 	item.ID = fmt.Sprintf("url-%d", m.nextSeq)
 	item.CreatedAt = now
 	item.UpdatedAt = now
+	if item.RedirectCode == 0 {
+		item.RedirectCode = DefaultRedirectCode
+	}
 	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
 	m.items[item.ID] = item
 	m.byCode[key] = item.ID
@@ -160,8 +166,10 @@ func (m *memoryRepo) ResolveAndIncrementClicks(_ context.Context, code string) (
 	if IsExpired(item.ExpiresAt, time.Now().UTC()) || (item.PasswordHash != nil && *item.PasswordHash != "") {
 		return ShortURL{}, ErrNotFound
 	}
+	now := time.Now().UTC()
 	item.Clicks++
-	item.UpdatedAt = time.Now().UTC()
+	item.LastAccessedAt = &now
+	item.UpdatedAt = now
 	m.items[id] = item
 	return item, nil
 }
@@ -177,8 +185,10 @@ func (m *memoryRepo) IncrementClicksIfNotExpired(_ context.Context, code string)
 	if IsExpired(item.ExpiresAt, time.Now().UTC()) {
 		return ShortURL{}, ErrNotFound
 	}
+	now := time.Now().UTC()
 	item.Clicks++
-	item.UpdatedAt = time.Now().UTC()
+	item.LastAccessedAt = &now
+	item.UpdatedAt = now
 	m.items[id] = item
 	return item, nil
 }
@@ -225,6 +235,19 @@ func (m *memoryRepo) UpdatePassword(_ context.Context, id string, passwordHash *
 	}
 	item.PasswordHash = passwordHash
 	item.HasPassword = passwordHash != nil && *passwordHash != ""
+	item.UpdatedAt = time.Now().UTC()
+	m.items[id] = item
+	return item, nil
+}
+
+func (m *memoryRepo) UpdateRedirectCode(_ context.Context, id string, redirectCode int) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.items[id]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	item.RedirectCode = redirectCode
 	item.UpdatedAt = time.Now().UTC()
 	m.items[id] = item
 	return item, nil
@@ -1555,5 +1578,209 @@ func TestLinkPasswordEndpoints(t *testing.T) {
 	}
 	if r := doReq(http.MethodGet, "/s/public-link", "", nil); r.Code != http.StatusFound {
 		t.Fatalf("expected 302 after removing password, got %d", r.Code)
+	}
+}
+
+func TestIsValidAndNormalizeRedirectCode(t *testing.T) {
+	for _, code := range []int{301, 302, 307} {
+		if !IsValidRedirectCode(code) {
+			t.Errorf("expected IsValidRedirectCode(%d) to be true", code)
+		}
+		got, err := NormalizeRedirectCode(code)
+		if err != nil || got != code {
+			t.Errorf("NormalizeRedirectCode(%d) = (%d, %v), want (%d, nil)", code, got, err, code)
+		}
+	}
+
+	got, err := NormalizeRedirectCode(0)
+	if err != nil || got != DefaultRedirectCode {
+		t.Errorf("NormalizeRedirectCode(0) = (%d, %v), want (%d, nil)", got, err, DefaultRedirectCode)
+	}
+
+	for _, bad := range []int{-1, 200, 303, 308, 404} {
+		if IsValidRedirectCode(bad) {
+			t.Errorf("expected IsValidRedirectCode(%d) to be false", bad)
+		}
+		if _, err := NormalizeRedirectCode(bad); !errors.Is(err, ErrInvalidRedirectCode) {
+			t.Errorf("NormalizeRedirectCode(%d) err = %v, want ErrInvalidRedirectCode", bad, err)
+		}
+	}
+}
+
+func TestRedirectStatusCodesHeadAndTracking(t *testing.T) {
+	now := time.Now().UTC()
+	past := now.Add(-time.Hour)
+	secretHash, err := auth.HashPassword("rahasia", LinkPasswordCost)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+
+	user1 := auth.User{ID: "user-1", Email: "u1@test.com", Username: "u1", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	user2 := auth.User{ID: "user-2", Email: "u2@test.com", Username: "u2", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	admin := auth.User{ID: "admin-1", Email: "admin@test.com", Username: "admin", Role: auth.RoleAdmin, CreatedAt: now, UpdatedAt: now}
+
+	repo, _, tokens, handler := newTestEnv(true,
+		ShortURL{
+			ID:            "url-301",
+			UserID:        strPtr(user1.ID),
+			Code:          "perm-link",
+			OriginalURL:   "https://example.com/permanent",
+			NormalizedURL: "https://example.com/permanent",
+			Mode:          ModeCustom,
+			RedirectCode:  http.StatusMovedPermanently,
+		},
+		ShortURL{
+			ID:            "url-307",
+			UserID:        strPtr(user1.ID),
+			Code:          "temp-link",
+			OriginalURL:   "https://example.com/temporary",
+			NormalizedURL: "https://example.com/temporary",
+			Mode:          ModeCustom,
+			RedirectCode:  http.StatusTemporaryRedirect,
+		},
+		ShortURL{
+			ID:            "url-exp",
+			UserID:        strPtr(user1.ID),
+			Code:          "exp-head",
+			OriginalURL:   "https://example.com/expired",
+			NormalizedURL: "https://example.com/expired",
+			Mode:          ModeCustom,
+			ExpiresAt:     &past,
+		},
+		ShortURL{
+			ID:            "url-sec",
+			UserID:        strPtr(user1.ID),
+			Code:          "sec-head",
+			OriginalURL:   "https://example.com/secret",
+			NormalizedURL: "https://example.com/secret",
+			Mode:          ModeCustom,
+			PasswordHash:  &secretHash,
+		},
+	)
+
+	u1Token, _ := tokens.Generate(user1)
+	u2Token, _ := tokens.Generate(user2)
+	adminToken, _ := tokens.Generate(admin)
+
+	optionalAuth := auth.OptionalAuth(tokens, "access_token", nil)
+	requireAuth := auth.RequireAuth(tokens, "access_token")
+
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/urls", optionalAuth(http.HandlerFunc(handler.Create)))
+	mux.Handle("PUT /api/urls/{id}/redirect-code", requireAuth(http.HandlerFunc(handler.UpdateRedirectCode)))
+	mux.HandleFunc("GET /s/{code}", handler.Redirect)
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// HEAD /s/perm-link returns 301 + Location + cache header WITHOUT incrementing clicks or setting LastAccessedAt
+	headRec := doReq(http.MethodHead, "/s/perm-link", "", nil)
+	if headRec.Code != http.StatusMovedPermanently {
+		t.Fatalf("expected 301 on HEAD perm-link, got %d", headRec.Code)
+	}
+	if headRec.Header().Get("Location") != "https://example.com/permanent" {
+		t.Fatalf("unexpected Location header: %q", headRec.Header().Get("Location"))
+	}
+	if headRec.Header().Get("Cache-Control") != "public, max-age=60" {
+		t.Fatalf("expected Cache-Control public, max-age=60 for 301, got %q", headRec.Header().Get("Cache-Control"))
+	}
+	if headRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff")
+	}
+	if headRec.Body.Len() != 0 {
+		t.Fatalf("expected empty body for HEAD redirect, got %q", headRec.Body.String())
+	}
+	item301, _ := repo.FindByID(context.Background(), "url-301")
+	if item301.Clicks != 0 || item301.LastAccessedAt != nil {
+		t.Fatalf("HEAD must not increment clicks or set lastAccessedAt, got clicks=%d lastAccessedAt=%v", item301.Clicks, item301.LastAccessedAt)
+	}
+
+	// HEAD on expired / password-protected / missing links
+	if r := doReq(http.MethodHead, "/s/exp-head", "", nil); r.Code != http.StatusGone {
+		t.Fatalf("expected 410 on HEAD expired, got %d", r.Code)
+	}
+	if r := doReq(http.MethodHead, "/s/sec-head", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on HEAD protected, got %d", r.Code)
+	}
+	if r := doReq(http.MethodHead, "/s/no-such-code", "", nil); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on HEAD missing, got %d", r.Code)
+	}
+
+	// GET /s/temp-link returns 307 + no-store + increments clicks + sets LastAccessedAt
+	getRec := doReq(http.MethodGet, "/s/temp-link", "", nil)
+	if getRec.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("expected 307 on GET temp-link, got %d", getRec.Code)
+	}
+	if getRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control no-store for 307, got %q", getRec.Header().Get("Cache-Control"))
+	}
+	item307, _ := repo.FindByID(context.Background(), "url-307")
+	if item307.Clicks != 1 || item307.LastAccessedAt == nil {
+		t.Fatalf("expected GET to increment clicks and set lastAccessedAt, got clicks=%d lastAccessedAt=%v", item307.Clicks, item307.LastAccessedAt)
+	}
+
+	// POST /api/urls validates and saves redirectCode
+	if r := doReq(http.MethodPost, "/api/urls", u1Token, CreateRequest{
+		OriginalURL:  "https://example.com/bad-rc",
+		Mode:         "auto",
+		RedirectCode: 308,
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid redirectCode on create, got %d: %s", r.Code, r.Body.String())
+	}
+	createRec := doReq(http.MethodPost, "/api/urls", u1Token, CreateRequest{
+		OriginalURL:  "https://example.com/good-301",
+		Mode:         "custom",
+		CustomAlias:  "created-301",
+		RedirectCode: 301,
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create with redirectCode 301, got %d: %s", createRec.Code, createRec.Body.String())
+	}
+	var createResp CreateResponse
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if createResp.URL.RedirectCode != 301 {
+		t.Fatalf("expected persisted redirectCode 301, got %d", createResp.URL.RedirectCode)
+	}
+	if r := doReq(http.MethodGet, "/s/created-301", "", nil); r.Code != http.StatusMovedPermanently {
+		t.Fatalf("expected 301 redirect for created-301, got %d", r.Code)
+	}
+
+	// PUT /api/urls/{id}/redirect-code auth, permissions & validation
+	if r := doReq(http.MethodPut, "/api/urls/url-301/redirect-code", "", UpdateRedirectCodeRequest{RedirectCode: 307}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 guest update redirectCode, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/url-301/redirect-code", u2Token, UpdateRedirectCodeRequest{RedirectCode: 307}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 non-owner update redirectCode, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/missing/redirect-code", u1Token, UpdateRedirectCodeRequest{RedirectCode: 307}); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing url update redirectCode, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/url-301/redirect-code", u1Token, UpdateRedirectCodeRequest{RedirectCode: 308}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid redirectCode update, got %d", r.Code)
+	}
+
+	// Admin updates url-301 -> 307, subsequent GET redirects with 307
+	updRec := doReq(http.MethodPut, "/api/urls/url-301/redirect-code", adminToken, UpdateRedirectCodeRequest{RedirectCode: 307})
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin update redirectCode, got %d: %s", updRec.Code, updRec.Body.String())
+	}
+	if r := doReq(http.MethodGet, "/s/perm-link", "", nil); r.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("expected 307 after updating redirectCode, got %d", r.Code)
 	}
 }

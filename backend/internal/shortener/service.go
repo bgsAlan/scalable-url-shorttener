@@ -457,6 +457,16 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 		}
 	}
 
+	redirectCode, err := NormalizeRedirectCode(req.RedirectCode)
+	if err != nil {
+		return CreateResponse{}, &auth.ValidationError{
+			Message: err.Error(),
+			Fields: map[string]string{
+				"redirectCode": err.Error(),
+			},
+		}
+	}
+
 	var ownerID *string
 	if trimmed := strings.TrimSpace(userID); trimmed != "" {
 		ownerID = &trimmed
@@ -518,9 +528,9 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 
 	var resp CreateResponse
 	if mode == ModeCustom {
-		resp, err = s.createCustom(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req.CustomAlias, expiresAt, passwordHash)
+		resp, err = s.createCustom(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req.CustomAlias, expiresAt, passwordHash, redirectCode)
 	} else {
-		resp, err = s.createAuto(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req, expiresAt, passwordHash)
+		resp, err = s.createAuto(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req, expiresAt, passwordHash, redirectCode)
 	}
 	if err != nil {
 		if isGuest {
@@ -533,7 +543,7 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 	return resp, nil
 }
 
-func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL, normalizedURL, rawAlias string, expiresAt *time.Time, passwordHash *string) (CreateResponse, error) {
+func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL, normalizedURL, rawAlias string, expiresAt *time.Time, passwordHash *string, redirectCode int) (CreateResponse, error) {
 	if strings.TrimSpace(rawAlias) == "" {
 		msg := "Custom alias wajib diisi jika mode Custom Alias dipilih."
 		return CreateResponse{}, &auth.ValidationError{
@@ -573,6 +583,7 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 		CollisionRetries: 0,
 		ExpiresAt:        expiresAt,
 		PasswordHash:     passwordHash,
+		RedirectCode:     redirectCode,
 	})
 	if err != nil {
 		// Race-condition safety: another concurrent request inserted the same alias
@@ -595,7 +606,7 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 	}, nil
 }
 
-func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, normalizedURL string, req CreateRequest, expiresAt *time.Time, passwordHash *string) (CreateResponse, error) {
+func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, normalizedURL string, req CreateRequest, expiresAt *time.Time, passwordHash *string, redirectCode int) (CreateResponse, error) {
 	currentLen := clampCodeLength(req.CodeLength)
 	retryLog := make([]string, 0)
 	retries := 0
@@ -662,6 +673,7 @@ func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, 
 			CollisionRetries: retries,
 			ExpiresAt:        expiresAt,
 			PasswordHash:     passwordHash,
+			RedirectCode:     redirectCode,
 		})
 		if err != nil {
 			if errors.Is(err, ErrCodeTaken) {
@@ -996,6 +1008,77 @@ func (s *Service) ResolveByCode(ctx context.Context, code string) (ResolveRespon
 		CreatedAt:       item.CreatedAt,
 		RedirectPath:    "/s/" + item.Code,
 	}, nil
+}
+
+// NormalizeRedirectCode memvalidasi dan menormalisasi HTTP redirect status code (0 -> 302).
+func NormalizeRedirectCode(code int) (int, error) {
+	if code == 0 {
+		return DefaultRedirectCode, nil
+	}
+	if !IsValidRedirectCode(code) {
+		return 0, ErrInvalidRedirectCode
+	}
+	return code, nil
+}
+
+// UpdateRedirectCode mengubah kode status HTTP redirect (301/302/307) milik short URL (hanya pemilik atau admin).
+func (s *Service) UpdateRedirectCode(ctx context.Context, actorID string, actorRole auth.Role, targetID string, redirectCode int) (ShortURL, error) {
+	trimmedID := strings.TrimSpace(targetID)
+	if trimmedID == "" {
+		return ShortURL{}, ErrNotFound
+	}
+
+	item, err := s.repo.FindByID(ctx, trimmedID)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	isAdmin := actorRole == auth.RoleAdmin
+	isOwner := item.UserID != nil && *item.UserID == actorID
+	if !isAdmin && !isOwner {
+		return ShortURL{}, ErrForbidden
+	}
+
+	normalized, err := NormalizeRedirectCode(redirectCode)
+	if err != nil {
+		return ShortURL{}, &auth.ValidationError{
+			Message: err.Error(),
+			Fields:  map[string]string{"redirectCode": err.Error()},
+		}
+	}
+
+	return s.repo.UpdateRedirectCode(ctx, item.ID, normalized)
+}
+
+// ResolveForHead melakukan lookup read-only untuk request HEAD /s/{code} TANPA menambah jumlah klik atau mengubah last_accessed_at.
+func (s *Service) ResolveForHead(ctx context.Context, code string) (ShortURL, error) {
+	normalized, formatErr := validateAliasFormat(code)
+	if normalized == "" || formatErr != "" {
+		return ShortURL{}, ErrNotFound
+	}
+
+	item, err := s.repo.FindByCode(ctx, normalized)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	if IsExpired(item.ExpiresAt, time.Now().UTC()) {
+		return ShortURL{}, ErrExpired
+	}
+	if item.HasPassword || (item.PasswordHash != nil && *item.PasswordHash != "") {
+		return ShortURL{}, ErrPasswordRequired
+	}
+
+	parsedTarget, err := parseSafeTarget(item.NormalizedURL)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	item.NormalizedURL = parsedTarget.String()
+	if item.RedirectCode == 0 {
+		item.RedirectCode = DefaultRedirectCode
+	}
+
+	return item, nil
 }
 
 func (s *Service) ResolveForRedirect(ctx context.Context, code string) (ShortURL, error) {

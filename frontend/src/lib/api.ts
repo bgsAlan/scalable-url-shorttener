@@ -243,6 +243,7 @@ export function deleteUserApi(userId: string): Promise<{ message: string }> {
 }
 
 export type ShortCodeMode = 'auto' | 'custom'
+export type RedirectCode = 301 | 302 | 307
 export type LinkStatus =
     | 'active'
     | 'redirect'
@@ -265,6 +266,10 @@ export interface ShortUrlItem {
     lastCheckedAt?: string
     lastStatusError?: string
     lastResponseTimeMs?: number
+    expiresAt?: string
+    hasPassword?: boolean
+    redirectCode?: RedirectCode
+    lastAccessedAt?: string
     createdAt: string
     updatedAt: string
 }
@@ -283,6 +288,33 @@ export interface CreateShortUrlApiPayload {
     codeLength?: number
     preferredCode?: string
     simulateCollisions?: boolean
+    expiresAt?: string | null
+    password?: string
+    redirectCode?: RedirectCode
+}
+
+export interface UpdateExpirationResponse {
+    message: string
+    url: ShortUrlItem
+}
+
+export interface UpdatePasswordResponse {
+    message: string
+    url: ShortUrlItem
+}
+
+export interface UpdateRedirectCodeResponse {
+    message: string
+    url: ShortUrlItem
+}
+
+export interface UnlockShortUrlApiResponse {
+    code: string
+    originalUrl: string
+    normalizedUrl: string
+    destinationHost: string
+    clicks: number
+    redirectPath: string
 }
 
 export interface GuestQuota {
@@ -365,6 +397,58 @@ export function deleteShortUrlApi(id: string): Promise<{ message: string }> {
     })
 }
 
+export function updateShortUrlExpirationApi(
+    id: string,
+    expiresAt: string | null,
+): Promise<UpdateExpirationResponse> {
+    return request<UpdateExpirationResponse>(
+        `/api/urls/${encodeURIComponent(id)}/expiration`,
+        {
+            method: 'PUT',
+            body: JSON.stringify({ expiresAt }),
+        },
+    )
+}
+
+export function updateShortUrlPasswordApi(
+    id: string,
+    password: string | null,
+): Promise<UpdatePasswordResponse> {
+    return request<UpdatePasswordResponse>(
+        `/api/urls/${encodeURIComponent(id)}/password`,
+        {
+            method: 'PUT',
+            body: JSON.stringify({ password }),
+        },
+    )
+}
+
+export function updateShortUrlRedirectCodeApi(
+    id: string,
+    redirectCode: RedirectCode,
+): Promise<UpdateRedirectCodeResponse> {
+    return request<UpdateRedirectCodeResponse>(
+        `/api/urls/${encodeURIComponent(id)}/redirect-code`,
+        {
+            method: 'PUT',
+            body: JSON.stringify({ redirectCode }),
+        },
+    )
+}
+
+export function unlockShortUrlApi(
+    code: string,
+    password: string,
+): Promise<UnlockShortUrlApiResponse> {
+    return request<UnlockShortUrlApiResponse>(
+        `/api/urls/unlock/${encodeURIComponent(code.trim())}`,
+        {
+            method: 'POST',
+            body: JSON.stringify({ password }),
+        },
+    )
+}
+
 export function getGuestQuotaApi(): Promise<GuestQuota> {
     return request<GuestQuota>('/api/urls/quota')
 }
@@ -376,6 +460,9 @@ export interface ResolveShortUrlApiResponse {
     destinationHost: string
     mode: ShortCodeMode
     clicks: number
+    expiresAt?: string
+    isExpired: boolean
+    hasPassword: boolean
     createdAt: string
     redirectPath: string
 }

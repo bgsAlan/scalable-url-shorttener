@@ -2,6 +2,7 @@ package shortener
 
 import (
 	"errors"
+	"net/http"
 	"time"
 )
 
@@ -27,6 +28,8 @@ const (
 	MinLinkPasswordLength = 4
 	MaxLinkPasswordLength = 72
 	LinkPasswordCost      = 10
+
+	DefaultRedirectCode = 302
 )
 
 type Mode string
@@ -43,16 +46,17 @@ const (
 )
 
 var (
-	ErrNotFound          = errors.New("short URL tidak ditemukan")
-	ErrExpired           = errors.New("short URL sudah kedaluwarsa")
-	ErrPasswordRequired  = errors.New("short URL ini dilindungi password")
-	ErrInvalidPassword   = errors.New("password short URL tidak sesuai")
-	ErrInvalidCode       = errors.New("format short code tidak valid")
-	ErrUnsafeTarget      = errors.New("URL tujuan tidak aman untuk diarahkan")
-	ErrForbidden         = errors.New("anda tidak memiliki izin untuk mengelola short URL ini")
-	ErrCodeTaken         = errors.New("short code atau alias sudah digunakan")
-	ErrCollisionExhaust  = errors.New("gagal menghasilkan short code unik setelah beberapa percobaan. Silakan coba lagi")
-	ErrGuestLimitReached = errors.New("batas generate untuk Guest telah tercapai (maksimal 5 kali). Silakan masuk atau daftar akun untuk membuat short URL tanpa batas")
+	ErrNotFound            = errors.New("short URL tidak ditemukan")
+	ErrExpired             = errors.New("short URL sudah kedaluwarsa")
+	ErrPasswordRequired    = errors.New("short URL ini dilindungi password")
+	ErrInvalidPassword     = errors.New("password short URL tidak sesuai")
+	ErrInvalidRedirectCode = errors.New("kode redirect tidak valid. Gunakan 301, 302, atau 307")
+	ErrInvalidCode         = errors.New("format short code tidak valid")
+	ErrUnsafeTarget        = errors.New("URL tujuan tidak aman untuk diarahkan")
+	ErrForbidden           = errors.New("anda tidak memiliki izin untuk mengelola short URL ini")
+	ErrCodeTaken           = errors.New("short code atau alias sudah digunakan")
+	ErrCollisionExhaust    = errors.New("gagal menghasilkan short code unik setelah beberapa percobaan. Silakan coba lagi")
+	ErrGuestLimitReached   = errors.New("batas generate untuk Guest telah tercapai (maksimal 5 kali). Silakan masuk atau daftar akun untuk membuat short URL tanpa batas")
 )
 
 type ShortURL struct {
@@ -72,6 +76,8 @@ type ShortURL struct {
 	ExpiresAt          *time.Time  `json:"expiresAt,omitempty"`
 	PasswordHash       *string     `json:"-"`
 	HasPassword        bool        `json:"hasPassword"`
+	RedirectCode       int         `json:"redirectCode"`
+	LastAccessedAt     *time.Time  `json:"lastAccessedAt,omitempty"`
 	CreatedAt          time.Time   `json:"createdAt"`
 	UpdatedAt          time.Time   `json:"updatedAt"`
 }
@@ -115,8 +121,18 @@ type CreateRequest struct {
 	CodeLength         int     `json:"codeLength"`
 	PreferredCode      string  `json:"preferredCode"`
 	SimulateCollisions bool    `json:"simulateCollisions"`
-	ExpiresAt          *string `json:"expiresAt,omitempty"` // RFC3339, null/kosong = tidak kedaluwarsa
-	Password           *string `json:"password,omitempty"`  // null/kosong = publik (tanpa password)
+	ExpiresAt          *string `json:"expiresAt,omitempty"`    // RFC3339, null/kosong = tidak kedaluwarsa
+	Password           *string `json:"password,omitempty"`     // null/kosong = publik (tanpa password)
+	RedirectCode       int     `json:"redirectCode,omitempty"` // 0 = default 302; boleh 301, 302, atau 307
+}
+
+type UpdateRedirectCodeRequest struct {
+	RedirectCode int `json:"redirectCode"`
+}
+
+type UpdateRedirectCodeResponse struct {
+	Message string   `json:"message"`
+	URL     ShortURL `json:"url"`
 }
 
 type UpdateExpirationRequest struct {
@@ -239,4 +255,9 @@ type ListFilter struct {
 	UserID     string // Empty means all users (admin scope=all)
 	Search     string
 	ModeFilter string
+}
+
+// IsValidRedirectCode memeriksa apakah HTTP redirect status code didukung (301, 302, atau 307).
+func IsValidRedirectCode(code int) bool {
+	return code == http.StatusMovedPermanently || code == http.StatusFound || code == http.StatusTemporaryRedirect
 }

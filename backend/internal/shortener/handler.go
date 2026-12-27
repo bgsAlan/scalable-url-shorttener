@@ -183,6 +183,42 @@ func (h *Handler) UpdatePassword(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) UpdateRedirectCode(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actorID, ok := auth.UserIDFromContext(ctx)
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+
+	actorRole := auth.UserRoleFromContext(ctx)
+	targetID := r.PathValue("id")
+
+	var req UpdateRedirectCodeRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated, err := h.service.UpdateRedirectCode(ctx, actorID, actorRole, targetID, req.RedirectCode)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, UpdateRedirectCodeResponse{
+		Message: "Kode redirect short URL berhasil diperbarui.",
+		URL:     updated,
+	})
+}
+
+func redirectCacheControl(statusCode int) string {
+	if statusCode == http.StatusMovedPermanently {
+		return "public, max-age=60"
+	}
+	return "no-store"
+}
+
 func (h *Handler) Unlock(w http.ResponseWriter, r *http.Request) {
 	code := r.PathValue("code")
 
@@ -266,7 +302,16 @@ func (h *Handler) ValidateStatusByID(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 	code := r.PathValue("code")
-	item, err := h.service.ResolveForRedirect(r.Context(), code)
+
+	var (
+		item ShortURL
+		err  error
+	)
+	if r.Method == http.MethodHead {
+		item, err = h.service.ResolveForHead(r.Context(), code)
+	} else {
+		item, err = h.service.ResolveForRedirect(r.Context(), code)
+	}
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
@@ -289,9 +334,21 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Cache-Control", "no-store")
+	statusCode := item.RedirectCode
+	if statusCode == 0 {
+		statusCode = DefaultRedirectCode
+	}
+
+	w.Header().Set("Cache-Control", redirectCacheControl(statusCode))
 	w.Header().Set("Referrer-Policy", "no-referrer-when-downgrade")
-	http.Redirect(w, r, item.NormalizedURL, http.StatusFound)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Location", item.NormalizedURL)
+		w.WriteHeader(statusCode)
+		return
+	}
+	http.Redirect(w, r, item.NormalizedURL, statusCode)
 }
 
 func (h *Handler) writeError(w http.ResponseWriter, err error) {
@@ -318,6 +375,8 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 		})
 	case errors.Is(err, ErrInvalidCode):
 		httpx.WriteError(w, http.StatusBadRequest, ErrInvalidCode.Error())
+	case errors.Is(err, ErrInvalidRedirectCode):
+		httpx.WriteError(w, http.StatusBadRequest, ErrInvalidRedirectCode.Error())
 	case errors.Is(err, ErrUnsafeTarget):
 		httpx.WriteError(w, http.StatusUnprocessableEntity, ErrUnsafeTarget.Error())
 	case errors.Is(err, ErrNotFound):

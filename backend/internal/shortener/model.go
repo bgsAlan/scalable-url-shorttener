@@ -9,17 +9,24 @@ const (
 	ModeAuto   Mode = "auto"
 	ModeCustom Mode = "custom"
 
-	DefaultCodeLength   = 6
-	MinCodeLength       = 5
-	MaxCodeLength       = 10
-	MaxURLLength        = 2048
-	MinAliasLength      = 3
-	MaxAliasLength      = 32
+	DefaultCodeLength    = 6
+	MinCodeLength        = 5
+	MaxCodeLength        = 10
+	MaxURLLength         = 2048
+	MinAliasLength       = 3
+	MaxAliasLength       = 32
 	MaxCollisionRetries  = 5
 	GuestGenerateLimit   = 5
 	DefaultStatusTimeout = 6 * time.Second
 	MaxStatusRedirects   = 5
 	StatusUserAgent      = "ScalableURLShortener-LinkChecker/1.0"
+
+	MinExpirationDuration = 1 * time.Minute
+	MaxExpirationDuration = 365 * 24 * time.Hour
+
+	MinLinkPasswordLength = 4
+	MaxLinkPasswordLength = 72
+	LinkPasswordCost      = 10
 )
 
 type Mode string
@@ -37,6 +44,9 @@ const (
 
 var (
 	ErrNotFound          = errors.New("short URL tidak ditemukan")
+	ErrExpired           = errors.New("short URL sudah kedaluwarsa")
+	ErrPasswordRequired  = errors.New("short URL ini dilindungi password")
+	ErrInvalidPassword   = errors.New("password short URL tidak sesuai")
 	ErrInvalidCode       = errors.New("format short code tidak valid")
 	ErrUnsafeTarget      = errors.New("URL tujuan tidak aman untuk diarahkan")
 	ErrForbidden         = errors.New("anda tidak memiliki izin untuk mengelola short URL ini")
@@ -59,6 +69,9 @@ type ShortURL struct {
 	LastCheckedAt      *time.Time  `json:"lastCheckedAt,omitempty"`
 	LastStatusError    *string     `json:"lastStatusError,omitempty"`
 	LastResponseTimeMs *int        `json:"lastResponseTimeMs,omitempty"`
+	ExpiresAt          *time.Time  `json:"expiresAt,omitempty"`
+	PasswordHash       *string     `json:"-"`
+	HasPassword        bool        `json:"hasPassword"`
 	CreatedAt          time.Time   `json:"createdAt"`
 	UpdatedAt          time.Time   `json:"updatedAt"`
 }
@@ -96,12 +109,45 @@ type URLSummary struct {
 }
 
 type CreateRequest struct {
-	OriginalURL        string `json:"originalUrl"`
-	Mode               string `json:"mode"`
-	CustomAlias        string `json:"customAlias"`
-	CodeLength         int    `json:"codeLength"`
-	PreferredCode      string `json:"preferredCode"`
-	SimulateCollisions bool   `json:"simulateCollisions"`
+	OriginalURL        string  `json:"originalUrl"`
+	Mode               string  `json:"mode"`
+	CustomAlias        string  `json:"customAlias"`
+	CodeLength         int     `json:"codeLength"`
+	PreferredCode      string  `json:"preferredCode"`
+	SimulateCollisions bool    `json:"simulateCollisions"`
+	ExpiresAt          *string `json:"expiresAt,omitempty"` // RFC3339, null/kosong = tidak kedaluwarsa
+	Password           *string `json:"password,omitempty"`  // null/kosong = publik (tanpa password)
+}
+
+type UpdateExpirationRequest struct {
+	ExpiresAt *string `json:"expiresAt"` // RFC3339, null/kosong = hapus expiration (permanen)
+}
+
+type UpdateExpirationResponse struct {
+	Message string   `json:"message"`
+	URL     ShortURL `json:"url"`
+}
+
+type UpdatePasswordRequest struct {
+	Password *string `json:"password"` // null/kosong = hapus password (publik)
+}
+
+type UpdatePasswordResponse struct {
+	Message string   `json:"message"`
+	URL     ShortURL `json:"url"`
+}
+
+type UnlockRequest struct {
+	Password string `json:"password"`
+}
+
+type UnlockResponse struct {
+	Code            string `json:"code"`
+	OriginalURL     string `json:"originalUrl"`
+	NormalizedURL   string `json:"normalizedUrl"`
+	DestinationHost string `json:"destinationHost"`
+	Clicks          int64  `json:"clicks"`
+	RedirectPath    string `json:"redirectPath"`
 }
 
 type GuestQuota struct {
@@ -132,14 +178,17 @@ type GenerateCodeResponse struct {
 }
 
 type ResolveResponse struct {
-	Code            string    `json:"code"`
-	OriginalURL     string    `json:"originalUrl"`
-	NormalizedURL   string    `json:"normalizedUrl"`
-	DestinationHost string    `json:"destinationHost"`
-	Mode            Mode      `json:"mode"`
-	Clicks          int64     `json:"clicks"`
-	CreatedAt       time.Time `json:"createdAt"`
-	RedirectPath    string    `json:"redirectPath"`
+	Code            string     `json:"code"`
+	OriginalURL     string     `json:"originalUrl"`
+	NormalizedURL   string     `json:"normalizedUrl"`
+	DestinationHost string     `json:"destinationHost"`
+	Mode            Mode       `json:"mode"`
+	Clicks          int64      `json:"clicks"`
+	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
+	IsExpired       bool       `json:"isExpired"`
+	HasPassword     bool       `json:"hasPassword"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	RedirectPath    string     `json:"redirectPath"`
 }
 
 type ListResponse struct {

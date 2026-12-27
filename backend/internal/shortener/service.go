@@ -81,7 +81,6 @@ func (s *Service) SetSelfHosts(hosts ...string) {
 	}
 }
 
-
 func GenerateRandomCode(length int) (string, error) {
 	safeLen := clampCodeLength(length)
 	maxIdx := big.NewInt(int64(len(base62Alphabet)))
@@ -438,6 +437,26 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 		}
 	}
 
+	expiresAt, err := ParseAndValidateExpiration(req.ExpiresAt, time.Now().UTC())
+	if err != nil {
+		return CreateResponse{}, &auth.ValidationError{
+			Message: err.Error(),
+			Fields: map[string]string{
+				"expiresAt": err.Error(),
+			},
+		}
+	}
+
+	passwordHash, err := ValidateAndHashLinkPassword(req.Password)
+	if err != nil {
+		return CreateResponse{}, &auth.ValidationError{
+			Message: err.Error(),
+			Fields: map[string]string{
+				"password": err.Error(),
+			},
+		}
+	}
+
 	var ownerID *string
 	if trimmed := strings.TrimSpace(userID); trimmed != "" {
 		ownerID = &trimmed
@@ -499,9 +518,9 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 
 	var resp CreateResponse
 	if mode == ModeCustom {
-		resp, err = s.createCustom(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req.CustomAlias)
+		resp, err = s.createCustom(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req.CustomAlias, expiresAt, passwordHash)
 	} else {
-		resp, err = s.createAuto(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req)
+		resp, err = s.createAuto(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req, expiresAt, passwordHash)
 	}
 	if err != nil {
 		if isGuest {
@@ -514,7 +533,7 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 	return resp, nil
 }
 
-func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL, normalizedURL, rawAlias string) (CreateResponse, error) {
+func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL, normalizedURL, rawAlias string, expiresAt *time.Time, passwordHash *string) (CreateResponse, error) {
 	if strings.TrimSpace(rawAlias) == "" {
 		msg := "Custom alias wajib diisi jika mode Custom Alias dipilih."
 		return CreateResponse{}, &auth.ValidationError{
@@ -552,6 +571,8 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 		NormalizedURL:    normalizedURL,
 		Mode:             ModeCustom,
 		CollisionRetries: 0,
+		ExpiresAt:        expiresAt,
+		PasswordHash:     passwordHash,
 	})
 	if err != nil {
 		// Race-condition safety: another concurrent request inserted the same alias
@@ -574,7 +595,7 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 	}, nil
 }
 
-func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, normalizedURL string, req CreateRequest) (CreateResponse, error) {
+func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, normalizedURL string, req CreateRequest, expiresAt *time.Time, passwordHash *string) (CreateResponse, error) {
 	currentLen := clampCodeLength(req.CodeLength)
 	retryLog := make([]string, 0)
 	retries := 0
@@ -639,6 +660,8 @@ func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, 
 			NormalizedURL:    normalizedURL,
 			Mode:             ModeAuto,
 			CollisionRetries: retries,
+			ExpiresAt:        expiresAt,
+			PasswordHash:     passwordHash,
 		})
 		if err != nil {
 			if errors.Is(err, ErrCodeTaken) {
@@ -736,6 +759,195 @@ func parseSafeTarget(rawURL string) (*url.URL, error) {
 	return parsed, nil
 }
 
+// IsExpired memeriksa apakah short URL sudah kedaluwarsa pada waktu `now`.
+//
+// Parameter `now` sengaja di-inject (bukan panggil time.Now() di dalam) supaya fungsi ini
+// pure dan gampang di-unit test dengan timestamp tetap.
+func IsExpired(expiresAt *time.Time, now time.Time) bool {
+	if expiresAt == nil {
+		return false
+	}
+	return !now.UTC().Before(expiresAt.UTC())
+}
+
+// ParseAndValidateExpiration mem-parse string RFC3339 menjadi *time.Time (UTC) dan memvalidasi rentang waktunya.
+// Mengembalikan (nil, nil) jika raw kosong/nil (artinya link tidak kedaluwarsa).
+func ParseAndValidateExpiration(raw *string, now time.Time) (*time.Time, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	parsed, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		return nil, errors.New("Format waktu kedaluwarsa tidak valid. Gunakan format ISO 8601 / RFC3339.")
+	}
+
+	exp := parsed.UTC()
+	nowUTC := now.UTC()
+	if !exp.After(nowUTC) {
+		return nil, errors.New("Waktu kedaluwarsa harus di masa depan.")
+	}
+
+	duration := exp.Sub(nowUTC)
+	if duration < MinExpirationDuration {
+		return nil, fmt.Errorf("Waktu kedaluwarsa minimal %s dari sekarang.", MinExpirationDuration)
+	}
+	if duration > MaxExpirationDuration {
+		return nil, fmt.Errorf("Waktu kedaluwarsa maksimal %s dari sekarang.", MaxExpirationDuration)
+	}
+
+	return &exp, nil
+}
+
+// UpdateExpiration memperbarui atau menghapus waktu kedaluwarsa milik short URL yang sudah ada (hanya pemilik atau admin).
+func (s *Service) UpdateExpiration(ctx context.Context, actorID string, actorRole auth.Role, targetID string, rawExpiresAt *string) (ShortURL, error) {
+	trimmedID := strings.TrimSpace(targetID)
+	if trimmedID == "" {
+		return ShortURL{}, ErrNotFound
+	}
+
+	item, err := s.repo.FindByID(ctx, trimmedID)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	if actorRole != auth.RoleAdmin {
+		if item.UserID == nil || *item.UserID != actorID {
+			return ShortURL{}, ErrForbidden
+		}
+	}
+
+	expiresAt, err := ParseAndValidateExpiration(rawExpiresAt, time.Now().UTC())
+	if err != nil {
+		return ShortURL{}, &auth.ValidationError{
+			Message: err.Error(),
+			Fields:  map[string]string{"expiresAt": err.Error()},
+		}
+	}
+
+	return s.repo.UpdateExpiration(ctx, item.ID, expiresAt)
+}
+
+// ValidateAndHashLinkPassword memvalidasi password link opsional lalu melakukan hash bcrypt.
+// Mengembalikan (nil, nil) jika raw nil atau kosong setelah di-trim (link publik tanpa password).
+func ValidateAndHashLinkPassword(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	if len(trimmed) < MinLinkPasswordLength {
+		return nil, fmt.Errorf("Password minimal %d karakter.", MinLinkPasswordLength)
+	}
+	if len(trimmed) > MaxLinkPasswordLength {
+		return nil, fmt.Errorf("Password maksimal %d byte.", MaxLinkPasswordLength)
+	}
+
+	hash, err := auth.HashPassword(trimmed, LinkPasswordCost)
+	if err != nil {
+		return nil, err
+	}
+	return &hash, nil
+}
+
+// VerifyLinkPassword memverifikasi apakah candidate cocok dengan passwordHash bcrypt yang tersimpan.
+func VerifyLinkPassword(passwordHash *string, candidate string) bool {
+	if passwordHash == nil || *passwordHash == "" {
+		return true
+	}
+
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return false
+	}
+
+	return auth.CheckPassword(*passwordHash, trimmed)
+}
+
+// UpdatePassword mengatur, mengganti, atau menghapus password short URL (hanya pemilik atau admin).
+func (s *Service) UpdatePassword(ctx context.Context, actorID string, actorRole auth.Role, targetID string, rawPassword *string) (ShortURL, error) {
+	trimmedID := strings.TrimSpace(targetID)
+	if trimmedID == "" {
+		return ShortURL{}, ErrNotFound
+	}
+
+	item, err := s.repo.FindByID(ctx, trimmedID)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	if actorRole != auth.RoleAdmin && (item.UserID == nil || *item.UserID != actorID) {
+		return ShortURL{}, ErrForbidden
+	}
+
+	hash, err := ValidateAndHashLinkPassword(rawPassword)
+	if err != nil {
+		return ShortURL{}, &auth.ValidationError{
+			Message: err.Error(),
+			Fields:  map[string]string{"password": err.Error()},
+		}
+	}
+
+	return s.repo.UpdatePassword(ctx, item.ID, hash)
+}
+
+// UnlockByCode memvalidasi password short URL, menambah jumlah klik secara atomic, lalu mengembalikan URL tujuan.
+func (s *Service) UnlockByCode(ctx context.Context, code string, password string) (UnlockResponse, error) {
+	normalized, errMsg := validateAliasFormat(code)
+	if normalized == "" || errMsg != "" {
+		return UnlockResponse{}, ErrInvalidCode
+	}
+
+	item, err := s.repo.FindByCode(ctx, normalized)
+	if err != nil {
+		return UnlockResponse{}, err
+	}
+
+	if IsExpired(item.ExpiresAt, time.Now().UTC()) {
+		return UnlockResponse{}, ErrExpired
+	}
+
+	if item.HasPassword || (item.PasswordHash != nil && *item.PasswordHash != "") {
+		if strings.TrimSpace(password) == "" {
+			return UnlockResponse{}, ErrPasswordRequired
+		}
+		if !VerifyLinkPassword(item.PasswordHash, password) {
+			return UnlockResponse{}, ErrInvalidPassword
+		}
+	}
+
+	validated, err := parseSafeTarget(item.NormalizedURL)
+	if err != nil {
+		return UnlockResponse{}, err
+	}
+
+	updated, err := s.repo.IncrementClicksIfNotExpired(ctx, normalized)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return UnlockResponse{}, ErrExpired
+		}
+		return UnlockResponse{}, err
+	}
+
+	return UnlockResponse{
+		Code:            updated.Code,
+		OriginalURL:     updated.OriginalURL,
+		NormalizedURL:   validated.String(),
+		DestinationHost: validated.Hostname(),
+		Clicks:          updated.Clicks,
+		RedirectPath:    "/s/" + updated.Code,
+	}, nil
+}
+
 // ResolveByCode performs a read-only lookup for a short URL without incrementing clicks.
 func (s *Service) ResolveByCode(ctx context.Context, code string) (ResolveResponse, error) {
 	normalized, formatErr := validateAliasFormat(code)
@@ -753,6 +965,24 @@ func (s *Service) ResolveByCode(ctx context.Context, code string) (ResolveRespon
 		return ResolveResponse{}, err
 	}
 
+	expired := IsExpired(item.ExpiresAt, time.Now().UTC())
+
+	if item.HasPassword {
+		return ResolveResponse{
+			Code:            item.Code,
+			OriginalURL:     "",
+			NormalizedURL:   "",
+			DestinationHost: "",
+			Mode:            item.Mode,
+			Clicks:          item.Clicks,
+			ExpiresAt:       item.ExpiresAt,
+			IsExpired:       expired,
+			HasPassword:     item.HasPassword,
+			CreatedAt:       item.CreatedAt,
+			RedirectPath:    "/s/" + item.Code,
+		}, nil
+	}
+
 	return ResolveResponse{
 		Code:            item.Code,
 		OriginalURL:     item.OriginalURL,
@@ -760,6 +990,9 @@ func (s *Service) ResolveByCode(ctx context.Context, code string) (ResolveRespon
 		DestinationHost: parsedTarget.Hostname(),
 		Mode:            item.Mode,
 		Clicks:          item.Clicks,
+		ExpiresAt:       item.ExpiresAt,
+		IsExpired:       expired,
+		HasPassword:     item.HasPassword,
 		CreatedAt:       item.CreatedAt,
 		RedirectPath:    "/s/" + item.Code,
 	}, nil
@@ -773,6 +1006,19 @@ func (s *Service) ResolveForRedirect(ctx context.Context, code string) (ShortURL
 
 	item, err := s.repo.ResolveAndIncrementClicks(ctx, normalized)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			if existing, findErr := s.repo.FindByCode(ctx, normalized); findErr == nil {
+				if IsExpired(existing.ExpiresAt, time.Now().UTC()) {
+					return ShortURL{}, ErrExpired
+				}
+				if existing.HasPassword || (existing.PasswordHash != nil && *existing.PasswordHash != "") {
+					return ShortURL{}, ErrPasswordRequired
+				}
+				return ShortURL{}, ErrNotFound
+			} else if !errors.Is(findErr, ErrNotFound) {
+				return ShortURL{}, findErr
+			}
+		}
 		return ShortURL{}, err
 	}
 

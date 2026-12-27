@@ -107,7 +107,7 @@ func main() {
 	shortenerService.SetSelfHosts(selfHosts...)
 	shortenerHandler := shortener.NewHandler(shortenerService, logger)
 
-	requireAuth := auth.RequireAuth(tokenManager, cfg.CookieName)
+	requireAuth := auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleUser, auth.RoleAdmin)
 	optionalAuth := auth.OptionalAuth(tokenManager, cfg.CookieName, accessService.ResolveRole)
 	requireAdmin := auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleAdmin)
 
@@ -198,6 +198,18 @@ func main() {
 	mux.Handle(
 		"POST /api/urls/{id}/validate",
 		requireAuth(http.HandlerFunc(shortenerHandler.ValidateStatusByID)),
+	)
+	mux.Handle(
+		"PUT /api/urls/{id}/expiration",
+		requireAuth(http.HandlerFunc(shortenerHandler.UpdateExpiration)),
+	)
+	mux.Handle(
+		"PUT /api/urls/{id}/password",
+		requireAuth(http.HandlerFunc(shortenerHandler.UpdatePassword)),
+	)
+	mux.Handle(
+		"POST /api/urls/unlock/{code}",
+		optionalAuth(http.HandlerFunc(shortenerHandler.Unlock)),
 	)
 	mux.Handle(
 		"DELETE /api/urls/{id}",

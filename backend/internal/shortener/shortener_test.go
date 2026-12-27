@@ -45,6 +45,7 @@ func newMemoryRepo(seed ...ShortURL) *memoryRepo {
 		if s.UpdatedAt.IsZero() {
 			s.UpdatedAt = s.CreatedAt
 		}
+		s.HasPassword = s.PasswordHash != nil && *s.PasswordHash != ""
 		m.items[s.ID] = s
 		m.byCode[strings.ToLower(s.Code)] = s.ID
 	}
@@ -65,6 +66,7 @@ func (m *memoryRepo) Create(_ context.Context, item ShortURL) (ShortURL, error) 
 	item.ID = fmt.Sprintf("url-%d", m.nextSeq)
 	item.CreatedAt = now
 	item.UpdatedAt = now
+	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
 	m.items[item.ID] = item
 	m.byCode[key] = item.ID
 	return item, nil
@@ -155,6 +157,26 @@ func (m *memoryRepo) ResolveAndIncrementClicks(_ context.Context, code string) (
 		return ShortURL{}, ErrNotFound
 	}
 	item := m.items[id]
+	if IsExpired(item.ExpiresAt, time.Now().UTC()) || (item.PasswordHash != nil && *item.PasswordHash != "") {
+		return ShortURL{}, ErrNotFound
+	}
+	item.Clicks++
+	item.UpdatedAt = time.Now().UTC()
+	m.items[id] = item
+	return item, nil
+}
+
+func (m *memoryRepo) IncrementClicksIfNotExpired(_ context.Context, code string) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.byCode[strings.ToLower(strings.TrimSpace(code))]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	item := m.items[id]
+	if IsExpired(item.ExpiresAt, time.Now().UTC()) {
+		return ShortURL{}, ErrNotFound
+	}
 	item.Clicks++
 	item.UpdatedAt = time.Now().UTC()
 	m.items[id] = item
@@ -176,6 +198,33 @@ func (m *memoryRepo) UpdateLinkStatus(_ context.Context, id string, status LinkS
 	item.LastStatusError = status.Error
 	ms := status.ResponseTimeMs
 	item.LastResponseTimeMs = &ms
+	item.UpdatedAt = time.Now().UTC()
+	m.items[id] = item
+	return item, nil
+}
+
+func (m *memoryRepo) UpdateExpiration(_ context.Context, id string, expiresAt *time.Time) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.items[id]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	item.ExpiresAt = expiresAt
+	item.UpdatedAt = time.Now().UTC()
+	m.items[id] = item
+	return item, nil
+}
+
+func (m *memoryRepo) UpdatePassword(_ context.Context, id string, passwordHash *string) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.items[id]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	item.PasswordHash = passwordHash
+	item.HasPassword = passwordHash != nil && *passwordHash != ""
 	item.UpdatedAt = time.Now().UTC()
 	m.items[id] = item
 	return item, nil
@@ -994,5 +1043,517 @@ func TestValidateLinkStatusEndpoints(t *testing.T) {
 	}
 	if !foundBroken || !foundActive {
 		t.Fatalf("expected persisted statuses in list response, got %+v", listResp.URLs)
+	}
+}
+
+func TestIsExpired(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	future := now.Add(time.Minute)
+	past := now.Add(-time.Minute)
+	exact := now
+	wib := time.FixedZone("WIB", 7*60*60)
+	exactWIB := now.In(wib)
+	pastWIB := now.Add(-time.Second).In(wib)
+
+	if IsExpired(nil, now) {
+		t.Errorf("expected nil expiresAt to never expire")
+	}
+	if IsExpired(&future, now) {
+		t.Errorf("expected future expiresAt not to be expired")
+	}
+	if !IsExpired(&exact, now) {
+		t.Errorf("expected exact boundary expiresAt == now to be expired")
+	}
+	if !IsExpired(&exactWIB, now) {
+		t.Errorf("expected exact boundary in WIB timezone to be expired")
+	}
+	if !IsExpired(&past, now) {
+		t.Errorf("expected past expiresAt to be expired")
+	}
+	if !IsExpired(&pastWIB, now) {
+		t.Errorf("expected past expiresAt in WIB timezone to be expired")
+	}
+}
+
+func TestParseAndValidateExpiration(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	// nil, empty, and whitespace -> permanent (nil, nil)
+	for _, raw := range []*string{nil, strPtr(""), strPtr("   ")} {
+		got, err := ParseAndValidateExpiration(raw, now)
+		if err != nil || got != nil {
+			t.Fatalf("expected (nil, nil) for %v, got (%v, %v)", raw, got, err)
+		}
+	}
+
+	// Valid UTC RFC3339
+	validUTC := now.Add(2 * time.Hour).Format(time.RFC3339)
+	got, err := ParseAndValidateExpiration(&validUTC, now)
+	if err != nil || got == nil {
+		t.Fatalf("expected valid UTC expiration, got (%v, %v)", got, err)
+	}
+	if !got.Equal(now.Add(2*time.Hour)) || got.Location() != time.UTC {
+		t.Fatalf("expected UTC normalized time %v, got %v (%v)", now.Add(2*time.Hour), got, got.Location())
+	}
+
+	// Valid non-UTC RFC3339 is normalized to UTC
+	wib := time.FixedZone("WIB", 7*60*60)
+	expectedUTC := now.Add(24 * time.Hour)
+	validWIB := expectedUTC.In(wib).Format(time.RFC3339)
+	got, err = ParseAndValidateExpiration(&validWIB, now)
+	if err != nil || got == nil {
+		t.Fatalf("expected valid WIB expiration, got (%v, %v)", got, err)
+	}
+	if !got.Equal(expectedUTC) || got.Location() != time.UTC {
+		t.Fatalf("expected UTC normalized time %v, got %v (%v)", expectedUTC, got, got.Location())
+	}
+
+	// Invalid cases
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{"invalid format", "2026-12-27"},
+		{"past", now.Add(-10 * time.Minute).Format(time.RFC3339)},
+		{"equal now", now.Format(time.RFC3339)},
+		{"below min duration", now.Add(MinExpirationDuration - time.Second).Format(time.RFC3339)},
+		{"above max duration", now.Add(MaxExpirationDuration + time.Second).Format(time.RFC3339)},
+	}
+	for _, tc := range invalidCases {
+		raw := tc.raw
+		if got, err := ParseAndValidateExpiration(&raw, now); err == nil || got != nil {
+			t.Errorf("%s: expected error for %q, got (%v, %v)", tc.name, tc.raw, got, err)
+		}
+	}
+}
+
+func TestExpirationEndpoints(t *testing.T) {
+	now := time.Now().UTC()
+	past := now.Add(-1 * time.Hour)
+	future := now.Add(24 * time.Hour)
+	user1 := auth.User{ID: "user-1", Email: "u1@test.com", Username: "u1", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	user2 := auth.User{ID: "user-2", Email: "u2@test.com", Username: "u2", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	admin := auth.User{ID: "admin-1", Email: "admin@test.com", Username: "admin", Role: auth.RoleAdmin, CreatedAt: now, UpdatedAt: now}
+
+	repo, _, tokens, handler := newTestEnv(true,
+		ShortURL{
+			ID:            "url-expired",
+			UserID:        strPtr(user1.ID),
+			Code:          "expired-link",
+			OriginalURL:   "https://example.com/old",
+			NormalizedURL: "https://example.com/old",
+			Mode:          ModeCustom,
+			Clicks:        2,
+			ExpiresAt:     &past,
+		},
+		ShortURL{
+			ID:            "url-active",
+			UserID:        strPtr(user1.ID),
+			Code:          "active-link",
+			OriginalURL:   "https://example.com/live",
+			NormalizedURL: "https://example.com/live",
+			Mode:          ModeCustom,
+			Clicks:        1,
+			ExpiresAt:     &future,
+		},
+	)
+
+	u1Token, _ := tokens.Generate(user1)
+	u2Token, _ := tokens.Generate(user2)
+	adminToken, _ := tokens.Generate(admin)
+
+	optionalAuth := auth.OptionalAuth(tokens, "access_token", nil)
+	requireAuth := auth.RequireAuth(tokens, "access_token")
+
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/urls", optionalAuth(http.HandlerFunc(handler.Create)))
+	mux.Handle("GET /api/urls/resolve/{code}", optionalAuth(http.HandlerFunc(handler.Resolve)))
+	mux.Handle("PUT /api/urls/{id}/expiration", requireAuth(http.HandlerFunc(handler.UpdateExpiration)))
+	mux.HandleFunc("GET /s/{code}", handler.Redirect)
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Redirect on expired link returns 410 Gone and does NOT increment clicks
+	rec := doReq(http.MethodGet, "/s/expired-link", "", nil)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for expired redirect, got %d: %s", rec.Code, rec.Body.String())
+	}
+	expiredItem, _ := repo.FindByID(context.Background(), "url-expired")
+	if expiredItem.Clicks != 2 {
+		t.Fatalf("expected expired redirect not to increment clicks, got %d", expiredItem.Clicks)
+	}
+
+	// Resolve on expired link returns isExpired=true and expiresAt
+	rec = doReq(http.MethodGet, "/api/urls/resolve/expired-link", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 resolve for expired link, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resolveResp ResolveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resolveResp); err != nil {
+		t.Fatalf("decode resolve expired: %v", err)
+	}
+	if !resolveResp.IsExpired || resolveResp.ExpiresAt == nil {
+		t.Fatalf("expected isExpired=true with expiresAt, got %+v", resolveResp)
+	}
+
+	// Redirect on active (unexpired) link returns 302 and increments clicks
+	rec = doReq(http.MethodGet, "/s/active-link", "", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 redirect for active link, got %d", rec.Code)
+	}
+	activeItem, _ := repo.FindByID(context.Background(), "url-active")
+	if activeItem.Clicks != 2 {
+		t.Fatalf("expected active redirect to increment clicks to 2, got %d", activeItem.Clicks)
+	}
+
+	// Create with invalid expiresAt -> 400
+	rec = doReq(http.MethodPost, "/api/urls", u1Token, CreateRequest{
+		OriginalURL: "https://example.com/bad-exp",
+		Mode:        "auto",
+		ExpiresAt:   strPtr(past.Format(time.RFC3339)),
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for past expiresAt on create, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Create with valid expiresAt -> 201 and stored as UTC
+	createExp := now.Add(48 * time.Hour).Truncate(time.Second)
+	rec = doReq(http.MethodPost, "/api/urls", u1Token, CreateRequest{
+		OriginalURL: "https://example.com/good-exp",
+		Mode:        "auto",
+		ExpiresAt:   strPtr(createExp.Format(time.RFC3339)),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid expiresAt on create, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var createResp CreateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if createResp.URL.ExpiresAt == nil || !createResp.URL.ExpiresAt.Equal(createExp) {
+		t.Fatalf("expected persisted expiresAt=%v, got %v", createExp, createResp.URL.ExpiresAt)
+	}
+
+	// PUT /api/urls/{id}/expiration auth, permissions & validation
+	newExpStr := now.Add(72 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	if r := doReq(http.MethodPut, "/api/urls/url-expired/expiration", "", UpdateExpirationRequest{ExpiresAt: &newExpStr}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for guest update expiration, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/url-expired/expiration", u2Token, UpdateExpirationRequest{ExpiresAt: &newExpStr}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-owner update expiration, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/nonexistent/expiration", u1Token, UpdateExpirationRequest{ExpiresAt: &newExpStr}); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing url update expiration, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/url-expired/expiration", u1Token, UpdateExpirationRequest{ExpiresAt: strPtr("not-a-date")}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid expiresAt update, got %d", r.Code)
+	}
+
+	// Owner extends expired link -> becomes active again and redirects
+	rec = doReq(http.MethodPut, "/api/urls/url-expired/expiration", u1Token, UpdateExpirationRequest{ExpiresAt: &newExpStr})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 owner update expiration, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if r := doReq(http.MethodGet, "/s/expired-link", "", nil); r.Code != http.StatusFound {
+		t.Fatalf("expected 302 after extending expired link, got %d", r.Code)
+	}
+
+	// Admin clears expiration (sets to null -> permanent)
+	rec = doReq(http.MethodPut, "/api/urls/url-active/expiration", adminToken, UpdateExpirationRequest{ExpiresAt: nil})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin clear expiration, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updResp UpdateExpirationResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &updResp); err != nil {
+		t.Fatalf("decode update expiration response: %v", err)
+	}
+	if updResp.URL.ExpiresAt != nil {
+		t.Fatalf("expected nil expiresAt after clearing, got %v", updResp.URL.ExpiresAt)
+	}
+}
+
+func TestValidateAndHashLinkPassword(t *testing.T) {
+	// nil, empty, whitespace -> public (nil, nil)
+	for _, raw := range []*string{nil, strPtr(""), strPtr("   ")} {
+		got, err := ValidateAndHashLinkPassword(raw)
+		if err != nil || got != nil {
+			t.Fatalf("expected (nil, nil) for %v, got (%v, %v)", raw, got, err)
+		}
+	}
+
+	// Valid password returns bcrypt hash distinct from plaintext
+	plain := "rahasia123"
+	hash, err := ValidateAndHashLinkPassword(&plain)
+	if err != nil || hash == nil {
+		t.Fatalf("expected valid hash, got (%v, %v)", hash, err)
+	}
+	if *hash == plain || !auth.CheckPassword(*hash, plain) {
+		t.Fatalf("expected valid bcrypt hash for password")
+	}
+
+	// Invalid lengths
+	tooShort := "123"
+	if got, err := ValidateAndHashLinkPassword(&tooShort); err == nil || got != nil {
+		t.Errorf("expected error for short password, got (%v, %v)", got, err)
+	}
+	tooLong := strings.Repeat("a", MaxLinkPasswordLength+1)
+	if got, err := ValidateAndHashLinkPassword(&tooLong); err == nil || got != nil {
+		t.Errorf("expected error for password exceeding 72 bytes, got (%v, %v)", got, err)
+	}
+}
+
+func TestVerifyLinkPassword(t *testing.T) {
+	if !VerifyLinkPassword(nil, "") {
+		t.Errorf("expected unprotected link (nil hash) to return true")
+	}
+	empty := ""
+	if !VerifyLinkPassword(&empty, "anything") {
+		t.Errorf("expected unprotected link (empty hash) to return true")
+	}
+
+	hash, err := auth.HashPassword("rahasia123", LinkPasswordCost)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	if VerifyLinkPassword(&hash, "") {
+		t.Errorf("expected empty candidate to return false")
+	}
+	if VerifyLinkPassword(&hash, "salah") {
+		t.Errorf("expected wrong password to return false")
+	}
+	if !VerifyLinkPassword(&hash, "rahasia123") {
+		t.Errorf("expected correct password to return true")
+	}
+	if !VerifyLinkPassword(&hash, "  rahasia123  ") {
+		t.Errorf("expected trimmed correct password to return true")
+	}
+}
+
+func TestLinkPasswordEndpoints(t *testing.T) {
+	now := time.Now().UTC()
+	past := now.Add(-1 * time.Hour)
+	user1 := auth.User{ID: "user-1", Email: "u1@test.com", Username: "u1", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	user2 := auth.User{ID: "user-2", Email: "u2@test.com", Username: "u2", Role: auth.RoleUser, CreatedAt: now, UpdatedAt: now}
+	admin := auth.User{ID: "admin-1", Email: "admin@test.com", Username: "admin", Role: auth.RoleAdmin, CreatedAt: now, UpdatedAt: now}
+
+	secretHash, err := auth.HashPassword("kopi123", LinkPasswordCost)
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+
+	repo, _, tokens, handler := newTestEnv(true,
+		ShortURL{
+			ID:            "url-secret",
+			UserID:        strPtr(user1.ID),
+			Code:          "secret-link",
+			OriginalURL:   "https://example.com/private",
+			NormalizedURL: "https://example.com/private",
+			Mode:          ModeCustom,
+			Clicks:        1,
+			PasswordHash:  &secretHash,
+		},
+		ShortURL{
+			ID:            "url-expired-secret",
+			UserID:        strPtr(user1.ID),
+			Code:          "expired-secret",
+			OriginalURL:   "https://example.com/old-private",
+			NormalizedURL: "https://example.com/old-private",
+			Mode:          ModeCustom,
+			ExpiresAt:     &past,
+			PasswordHash:  &secretHash,
+		},
+		ShortURL{
+			ID:            "url-unsafe-secret",
+			UserID:        strPtr(user1.ID),
+			Code:          "unsafe-secret",
+			OriginalURL:   "javascript:alert(1)",
+			NormalizedURL: "javascript:alert(1)",
+			Mode:          ModeCustom,
+			PasswordHash:  &secretHash,
+		},
+		ShortURL{
+			ID:            "url-public",
+			UserID:        strPtr(user1.ID),
+			Code:          "public-link",
+			OriginalURL:   "https://example.com/public",
+			NormalizedURL: "https://example.com/public",
+			Mode:          ModeCustom,
+		},
+	)
+
+	u1Token, _ := tokens.Generate(user1)
+	u2Token, _ := tokens.Generate(user2)
+	adminToken, _ := tokens.Generate(admin)
+
+	optionalAuth := auth.OptionalAuth(tokens, "access_token", nil)
+	requireAuth := auth.RequireAuth(tokens, "access_token")
+
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/urls", optionalAuth(http.HandlerFunc(handler.Create)))
+	mux.Handle("GET /api/urls/resolve/{code}", optionalAuth(http.HandlerFunc(handler.Resolve)))
+	mux.Handle("POST /api/urls/unlock/{code}", optionalAuth(http.HandlerFunc(handler.Unlock)))
+	mux.Handle("PUT /api/urls/{id}/password", requireAuth(http.HandlerFunc(handler.UpdatePassword)))
+	mux.HandleFunc("GET /s/{code}", handler.Redirect)
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create with too-short password -> 400
+	if r := doReq(http.MethodPost, "/api/urls", u1Token, CreateRequest{
+		OriginalURL: "https://example.com/new",
+		Mode:        "auto",
+		Password:    strPtr("12"),
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for short password on create, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// Create with valid password -> 201, hasPassword=true, hash NEVER leaked
+	rec := doReq(http.MethodPost, "/api/urls", u1Token, CreateRequest{
+		OriginalURL: "https://example.com/protected",
+		Mode:        "custom",
+		CustomAlias: "my-secret",
+		Password:    strPtr("rahasia99"),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create with password, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "passwordHash") || strings.Contains(rec.Body.String(), "$2a$") || strings.Contains(rec.Body.String(), "rahasia99") {
+		t.Fatalf("create response must never leak password or hash: %s", rec.Body.String())
+	}
+	var createResp CreateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if !createResp.URL.HasPassword {
+		t.Fatalf("expected hasPassword=true on created link")
+	}
+
+	// Resolve on protected link hides destination URL
+	rec = doReq(http.MethodGet, "/api/urls/resolve/secret-link", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 resolve protected link, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resolveResp ResolveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resolveResp); err != nil {
+		t.Fatalf("decode resolve protected link: %v", err)
+	}
+	if !resolveResp.HasPassword || resolveResp.OriginalURL != "" || resolveResp.NormalizedURL != "" || resolveResp.DestinationHost != "" {
+		t.Fatalf("protected resolve must hide destination URL, got %+v", resolveResp)
+	}
+
+	// Direct redirect on protected link returns 401 and does NOT increment clicks
+	if r := doReq(http.MethodGet, "/s/secret-link", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 direct redirect on protected link, got %d", r.Code)
+	}
+	secretItem, _ := repo.FindByID(context.Background(), "url-secret")
+	if secretItem.Clicks != 1 {
+		t.Fatalf("expected protected redirect not to increment clicks, got %d", secretItem.Clicks)
+	}
+
+	// Unlock validation & failure cases
+	if r := doReq(http.MethodPost, "/api/urls/unlock/ab", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid code on unlock, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/unlock/missing-link", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing code on unlock, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/unlock/expired-secret", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusGone {
+		t.Fatalf("expected 410 expired protected link on unlock, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/unlock/secret-link", "", UnlockRequest{Password: ""}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 empty password on unlock, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/unlock/secret-link", "", UnlockRequest{Password: "salah"}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 wrong password on unlock, got %d", r.Code)
+	}
+
+	// Unsafe destination does NOT increment clicks on unlock -> 422
+	if r := doReq(http.MethodPost, "/api/urls/unlock/unsafe-secret", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 unsafe destination on unlock, got %d", r.Code)
+	}
+	unsafeItem, _ := repo.FindByID(context.Background(), "url-unsafe-secret")
+	if unsafeItem.Clicks != 0 {
+		t.Fatalf("expected unsafe unlock not to increment clicks, got %d", unsafeItem.Clicks)
+	}
+
+	// Correct password unlocks and increments clicks -> 200
+	rec = doReq(http.MethodPost, "/api/urls/unlock/secret-link", "", UnlockRequest{Password: "kopi123"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 unlock with correct password, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var unlockResp UnlockResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &unlockResp); err != nil {
+		t.Fatalf("decode unlock response: %v", err)
+	}
+	if unlockResp.NormalizedURL != "https://example.com/private" || unlockResp.DestinationHost != "example.com" || unlockResp.Clicks != 2 {
+		t.Fatalf("unexpected unlock response: %+v", unlockResp)
+	}
+
+	// PUT /api/urls/{id}/password auth, permissions & validation
+	if r := doReq(http.MethodPut, "/api/urls/url-public/password", "", UpdatePasswordRequest{Password: strPtr("baru123")}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 guest update password, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/url-public/password", u2Token, UpdatePasswordRequest{Password: strPtr("baru123")}); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 non-owner update password, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/nonexistent/password", u1Token, UpdatePasswordRequest{Password: strPtr("baru123")}); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing url update password, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPut, "/api/urls/url-public/password", u1Token, UpdatePasswordRequest{Password: strPtr("12")}); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 short password update, got %d", r.Code)
+	}
+
+	// Owner sets password on public link -> direct redirect now returns 401
+	rec = doReq(http.MethodPut, "/api/urls/url-public/password", u1Token, UpdatePasswordRequest{Password: strPtr("baru123")})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 owner set password, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if r := doReq(http.MethodGet, "/s/public-link", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after protecting public link, got %d", r.Code)
+	}
+
+	// Admin removes password -> link becomes public again and redirects
+	rec = doReq(http.MethodPut, "/api/urls/url-public/password", adminToken, UpdatePasswordRequest{Password: nil})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin remove password, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updResp UpdatePasswordResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &updResp); err != nil {
+		t.Fatalf("decode update password response: %v", err)
+	}
+	if updResp.URL.HasPassword {
+		t.Fatalf("expected hasPassword=false after removing password")
+	}
+	if r := doReq(http.MethodGet, "/s/public-link", "", nil); r.Code != http.StatusFound {
+		t.Fatalf("expected 302 after removing password, got %d", r.Code)
 	}
 }

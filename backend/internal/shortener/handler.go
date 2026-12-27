@@ -129,6 +129,79 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
+func (h *Handler) UpdateExpiration(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+	targetID := r.PathValue("id")
+
+	var req UpdateExpirationRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated, err := h.service.UpdateExpiration(r.Context(), actorID, actorRole, targetID, req.ExpiresAt)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, UpdateExpirationResponse{
+		Message: "Waktu kedaluwarsa short URL berhasil diperbarui.",
+		URL:     updated,
+	})
+}
+
+func (h *Handler) UpdatePassword(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+	targetID := r.PathValue("id")
+
+	var req UpdatePasswordRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated, err := h.service.UpdatePassword(r.Context(), actorID, actorRole, targetID, req.Password)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, UpdatePasswordResponse{
+		Message: "Password short URL berhasil diperbarui.",
+		URL:     updated,
+	})
+}
+
+func (h *Handler) Unlock(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+
+	var req UnlockRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	resp, err := h.service.UnlockByCode(r.Context(), code, req.Password)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	actorID, ok := auth.UserIDFromContext(r.Context())
 	if !ok {
@@ -199,6 +272,14 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
 			return
 		}
+		if errors.Is(err, ErrExpired) {
+			httpx.WriteError(w, http.StatusGone, ErrExpired.Error())
+			return
+		}
+		if errors.Is(err, ErrPasswordRequired) {
+			httpx.WriteError(w, http.StatusUnauthorized, ErrPasswordRequired.Error())
+			return
+		}
 		if errors.Is(err, ErrUnsafeTarget) {
 			httpx.WriteError(w, http.StatusUnprocessableEntity, ErrUnsafeTarget.Error())
 			return
@@ -241,6 +322,12 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusUnprocessableEntity, ErrUnsafeTarget.Error())
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
+	case errors.Is(err, ErrExpired):
+		httpx.WriteError(w, http.StatusGone, ErrExpired.Error())
+	case errors.Is(err, ErrPasswordRequired):
+		httpx.WriteError(w, http.StatusUnauthorized, ErrPasswordRequired.Error())
+	case errors.Is(err, ErrInvalidPassword):
+		httpx.WriteError(w, http.StatusUnauthorized, ErrInvalidPassword.Error())
 	case errors.Is(err, ErrForbidden):
 		httpx.WriteError(w, http.StatusForbidden, ErrForbidden.Error())
 	case errors.Is(err, ErrCodeTaken):

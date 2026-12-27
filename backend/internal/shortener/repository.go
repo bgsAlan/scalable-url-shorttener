@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -19,7 +20,10 @@ type Repository interface {
 	List(ctx context.Context, filter ListFilter) ([]ShortURL, URLSummary, error)
 	DeleteByID(ctx context.Context, id string) error
 	ResolveAndIncrementClicks(ctx context.Context, code string) (ShortURL, error)
+	IncrementClicksIfNotExpired(ctx context.Context, code string) (ShortURL, error)
 	UpdateLinkStatus(ctx context.Context, id string, status LinkStatusUpdate) (ShortURL, error)
+	UpdateExpiration(ctx context.Context, id string, expiresAt *time.Time) (ShortURL, error)
+	UpdatePassword(ctx context.Context, id string, passwordHash *string) (ShortURL, error)
 	SampleExistingCodes(ctx context.Context, limit int) ([]string, error)
 	GetGuestUsage(ctx context.Context, guestKey string) (int, error)
 	ConsumeGuestQuota(ctx context.Context, guestKey string, limit int) (int, error)
@@ -34,7 +38,7 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
-const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, created_at, updated_at`
+const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, password_hash, created_at, updated_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -57,12 +61,15 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 		&item.LastCheckedAt,
 		&item.LastStatusError,
 		&item.LastResponseTimeMs,
+		&item.ExpiresAt,
+		&item.PasswordHash,
 		&item.CreatedAt,
 		&item.UpdatedAt,
 	)
 	if err != nil {
 		return ShortURL{}, err
 	}
+	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
 	if lastStatus != nil {
 		status := LinkStatus(*lastStatus)
 		item.LastLinkStatus = &status
@@ -73,9 +80,9 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortURL, error) {
 	const query = `
 		INSERT INTO short_urls (
-			user_id, code, original_url, normalized_url, mode, collision_retries
+			user_id, code, original_url, normalized_url, mode, collision_retries, expires_at, password_hash
 		)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING ` + shortURLSelectColumns
 
 	created, err := scanShortURL(r.pool.QueryRow(
@@ -87,6 +94,8 @@ func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortUR
 		item.NormalizedURL,
 		string(item.Mode),
 		item.CollisionRetries,
+		item.ExpiresAt,
+		item.PasswordHash,
 	))
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -241,6 +250,8 @@ func (r *PostgresRepository) ResolveAndIncrementClicks(ctx context.Context, code
 		SET clicks = clicks + 1,
 			updated_at = NOW()
 		WHERE LOWER(code) = LOWER($1)
+			AND (expires_at IS NULL OR expires_at > NOW())
+			AND password_hash IS NULL
 		RETURNING ` + shortURLSelectColumns
 
 	item, err := scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
@@ -249,6 +260,25 @@ func (r *PostgresRepository) ResolveAndIncrementClicks(ctx context.Context, code
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("resolve short url: %w", err)
+	}
+	return item, nil
+}
+
+func (r *PostgresRepository) IncrementClicksIfNotExpired(ctx context.Context, code string) (ShortURL, error) {
+	const query = `
+		UPDATE short_urls
+		SET clicks = clicks + 1,
+			updated_at = NOW()
+		WHERE LOWER(code) = LOWER($1)
+			AND (expires_at IS NULL OR expires_at > NOW())
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("increment unlocked short url clicks: %w", err)
 	}
 	return item, nil
 }
@@ -281,6 +311,44 @@ func (r *PostgresRepository) UpdateLinkStatus(ctx context.Context, id string, st
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("update link status: %w", err)
+	}
+	return item, nil
+}
+
+func (r *PostgresRepository) UpdateExpiration(ctx context.Context, id string, expiresAt *time.Time) (ShortURL, error) {
+	const query = `
+		UPDATE short_urls
+		SET expires_at = $2,
+			updated_at = NOW()
+		WHERE id = $1
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, id, expiresAt))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("update expiration: %w", err)
+	}
+	return item, nil
+}
+
+func (r *PostgresRepository) UpdatePassword(ctx context.Context, id string, passwordHash *string) (ShortURL, error) {
+	const query = `
+		UPDATE short_urls
+		SET password_hash = $2,
+			updated_at = NOW()
+		WHERE id = $1
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, id, passwordHash))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("update password: %w", err)
 	}
 	return item, nil
 }

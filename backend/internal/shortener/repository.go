@@ -17,7 +17,10 @@ type Repository interface {
 	ExistsByCode(ctx context.Context, code string) (bool, error)
 	FindByCode(ctx context.Context, code string) (ShortURL, error)
 	FindByID(ctx context.Context, id string) (ShortURL, error)
+	FindByIDWithOwner(ctx context.Context, id string) (ShortURL, error)
 	List(ctx context.Context, filter ListFilter) ([]ShortURL, URLSummary, error)
+	Update(ctx context.Context, id string, params LinkUpdateParams) (ShortURL, error)
+	SetActive(ctx context.Context, id string, isActive bool) (ShortURL, error)
 	DeleteByID(ctx context.Context, id string) error
 	ResolveAndIncrementClicks(ctx context.Context, code string) (ShortURL, error)
 	IncrementClicksIfNotExpired(ctx context.Context, code string) (ShortURL, error)
@@ -39,7 +42,9 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
-const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, password_hash, redirect_code, last_accessed_at, created_at, updated_at`
+const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, is_active, password_hash, redirect_code, last_accessed_at, created_at, updated_at`
+
+const shortURLSelectColumnsWithOwner = `s.id, s.user_id, s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at, u.id, u.username, u.email, u.first_name, u.last_name`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -63,6 +68,7 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 		&item.LastStatusError,
 		&item.LastResponseTimeMs,
 		&item.ExpiresAt,
+		&item.IsActive,
 		&item.PasswordHash,
 		&item.RedirectCode,
 		&item.LastAccessedAt,
@@ -73,11 +79,100 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 		return ShortURL{}, err
 	}
 	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
+	item.IsExpired = IsExpired(item.ExpiresAt, time.Now().UTC())
 	if lastStatus != nil {
 		status := LinkStatus(*lastStatus)
 		item.LastLinkStatus = &status
 	}
 	return item, nil
+}
+
+func scanShortURLWithOwner(scanner rowScanner, now time.Time) (ShortURL, error) {
+	var (
+		item      ShortURL
+		lastStat  *string
+		ownerID   *string
+		ownerUser *string
+		ownerMail *string
+		ownerF    *string
+		ownerL    *string
+	)
+	err := scanner.Scan(
+		&item.ID,
+		&item.UserID,
+		&item.Code,
+		&item.OriginalURL,
+		&item.NormalizedURL,
+		&item.Mode,
+		&item.CollisionRetries,
+		&item.Clicks,
+		&lastStat,
+		&item.LastHTTPStatus,
+		&item.LastCheckedAt,
+		&item.LastStatusError,
+		&item.LastResponseTimeMs,
+		&item.ExpiresAt,
+		&item.IsActive,
+		&item.PasswordHash,
+		&item.RedirectCode,
+		&item.LastAccessedAt,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+		&ownerID,
+		&ownerUser,
+		&ownerMail,
+		&ownerF,
+		&ownerL,
+	)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
+	item.IsExpired = IsExpired(item.ExpiresAt, now)
+	if lastStat != nil {
+		status := LinkStatus(*lastStat)
+		item.LastLinkStatus = &status
+	}
+	if ownerID != nil && *ownerID != "" {
+		owner := &LinkOwner{ID: *ownerID}
+		if ownerUser != nil {
+			owner.Username = *ownerUser
+		}
+		if ownerMail != nil {
+			owner.Email = *ownerMail
+		}
+		fullParts := make([]string, 0, 2)
+		if ownerF != nil && strings.TrimSpace(*ownerF) != "" {
+			fullParts = append(fullParts, strings.TrimSpace(*ownerF))
+		}
+		if ownerL != nil && strings.TrimSpace(*ownerL) != "" {
+			fullParts = append(fullParts, strings.TrimSpace(*ownerL))
+		}
+		owner.FullName = strings.Join(fullParts, " ")
+		item.Owner = owner
+	}
+	return item, nil
+}
+
+func buildListOrderBy(sortBy, sortDir string) string {
+	dir := "DESC"
+	if strings.EqualFold(sortDir, "asc") {
+		dir = "ASC"
+	}
+	switch sortBy {
+	case "clicks":
+		return fmt.Sprintf("s.clicks %s, s.created_at DESC, s.id DESC", dir)
+	case "code":
+		return fmt.Sprintf("LOWER(s.code) %s, s.created_at DESC, s.id DESC", dir)
+	case "expires_at":
+		return fmt.Sprintf("s.expires_at %s NULLS LAST, s.created_at DESC, s.id DESC", dir)
+	case "last_accessed_at":
+		return fmt.Sprintf("s.last_accessed_at %s NULLS LAST, s.created_at DESC, s.id DESC", dir)
+	case "updated_at":
+		return fmt.Sprintf("s.updated_at %s, s.id DESC", dir)
+	default:
+		return fmt.Sprintf("s.created_at %s, s.id DESC", dir)
+	}
 }
 
 func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortURL, error) {
@@ -158,27 +253,84 @@ func (r *PostgresRepository) FindByID(ctx context.Context, id string) (ShortURL,
 	return item, nil
 }
 
-func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]ShortURL, URLSummary, error) {
-	conditions := make([]string, 0, 3)
-	args := make([]any, 0, 3)
+func (r *PostgresRepository) FindByIDWithOwner(ctx context.Context, id string) (ShortURL, error) {
+	const query = `
+		SELECT ` + shortURLSelectColumnsWithOwner + `
+		FROM short_urls s
+		LEFT JOIN users u ON u.id = s.user_id
+		WHERE s.id = $1
+	`
+	item, err := scanShortURLWithOwner(r.pool.QueryRow(ctx, query, id), time.Now().UTC())
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("find short url by id with owner: %w", err)
+	}
+	return item, nil
+}
 
-	if strings.TrimSpace(filter.UserID) != "" {
-		args = append(args, strings.TrimSpace(filter.UserID))
-		conditions = append(conditions, fmt.Sprintf("user_id = $%d", len(args)))
+func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]ShortURL, URLSummary, error) {
+	conditions := make([]string, 0, 6)
+	args := make([]any, 0, 6)
+	userID := strings.TrimSpace(filter.UserID)
+
+	if userID != "" {
+		args = append(args, userID)
+		conditions = append(conditions, fmt.Sprintf("s.user_id = $%d", len(args)))
 	}
 
 	if trimmed := strings.TrimSpace(filter.Search); trimmed != "" {
 		args = append(args, "%"+strings.ToLower(trimmed)+"%")
 		idx := len(args)
-		conditions = append(
-			conditions,
-			fmt.Sprintf("(LOWER(code) LIKE $%d OR LOWER(original_url) LIKE $%d OR LOWER(normalized_url) LIKE $%d)", idx, idx, idx),
-		)
+		if userID == "" {
+			conditions = append(
+				conditions,
+				fmt.Sprintf(
+					"(LOWER(s.code) LIKE $%d OR LOWER(s.original_url) LIKE $%d OR LOWER(s.normalized_url) LIKE $%d OR LOWER(COALESCE(u.username, '')) LIKE $%d OR LOWER(COALESCE(u.email, '')) LIKE $%d)",
+					idx, idx, idx, idx, idx,
+				),
+			)
+		} else {
+			conditions = append(
+				conditions,
+				fmt.Sprintf(
+					"(LOWER(s.code) LIKE $%d OR LOWER(s.original_url) LIKE $%d OR LOWER(s.normalized_url) LIKE $%d)",
+					idx, idx, idx,
+				),
+			)
+		}
 	}
 
 	if filter.ModeFilter == string(ModeAuto) || filter.ModeFilter == string(ModeCustom) {
 		args = append(args, filter.ModeFilter)
-		conditions = append(conditions, fmt.Sprintf("mode = $%d", len(args)))
+		conditions = append(conditions, fmt.Sprintf("s.mode = $%d", len(args)))
+	}
+
+	switch filter.StatusFilter {
+	case "active":
+		conditions = append(conditions, "(s.is_active = TRUE AND (s.expires_at IS NULL OR s.expires_at > NOW()))")
+	case "inactive":
+		conditions = append(conditions, "s.is_active = FALSE")
+	case "expired":
+		conditions = append(conditions, "(s.expires_at IS NOT NULL AND s.expires_at <= NOW())")
+	case "protected":
+		conditions = append(conditions, "(s.password_hash IS NOT NULL AND s.password_hash <> '')")
+	case "public":
+		conditions = append(conditions, "(s.password_hash IS NULL OR s.password_hash = '')")
+	}
+
+	if filter.LinkStatus == "unchecked" {
+		conditions = append(conditions, "s.last_link_status IS NULL")
+	} else if filter.LinkStatus != "" {
+		args = append(args, filter.LinkStatus)
+		conditions = append(conditions, fmt.Sprintf("s.last_link_status = $%d", len(args)))
+	}
+
+	if filter.RedirectCode != 0 {
+		args = append(args, filter.RedirectCode)
+		conditions = append(conditions, fmt.Sprintf("s.redirect_code = $%d", len(args)))
 	}
 
 	whereClause := ""
@@ -186,20 +338,47 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 		whereClause = " WHERE " + strings.Join(conditions, " AND ")
 	}
 
-	listQuery := `
-		SELECT ` + shortURLSelectColumns + `
-		FROM short_urls
-	` + whereClause + ` ORDER BY created_at DESC`
+	countQuery := `
+		SELECT COUNT(*)::int
+		FROM short_urls s
+		LEFT JOIN users u ON u.id = s.user_id
+	` + whereClause
 
-	rows, err := r.pool.Query(ctx, listQuery, args...)
+	var filteredCount int
+	if err := r.pool.QueryRow(ctx, countQuery, args...).Scan(&filteredCount); err != nil {
+		return nil, URLSummary{}, fmt.Errorf("count filtered short urls: %w", err)
+	}
+
+	page := filter.Page
+	if page <= 0 {
+		page = DefaultPage
+	}
+	pageSize := filter.PageSize
+	if pageSize <= 0 {
+		pageSize = DefaultPageSize
+	}
+	offset := (page - 1) * pageSize
+
+	listArgs := append(append([]any(nil), args...), pageSize, offset)
+	limitIdx := len(listArgs) - 1
+	offsetIdx := len(listArgs)
+
+	listQuery := `
+		SELECT ` + shortURLSelectColumnsWithOwner + `
+		FROM short_urls s
+		LEFT JOIN users u ON u.id = s.user_id
+	` + whereClause + ` ORDER BY ` + buildListOrderBy(filter.SortBy, filter.SortDir) + fmt.Sprintf(" LIMIT $%d OFFSET $%d", limitIdx, offsetIdx)
+
+	rows, err := r.pool.Query(ctx, listQuery, listArgs...)
 	if err != nil {
 		return nil, URLSummary{}, fmt.Errorf("list short urls: %w", err)
 	}
 	defer rows.Close()
 
+	now := time.Now().UTC()
 	urls := make([]ShortURL, 0)
 	for rows.Next() {
-		item, err := scanShortURL(rows)
+		item, err := scanShortURLWithOwner(rows, now)
 		if err != nil {
 			return nil, URLSummary{}, fmt.Errorf("scan short url: %w", err)
 		}
@@ -209,32 +388,109 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 		return nil, URLSummary{}, fmt.Errorf("iterate short urls: %w", err)
 	}
 
-	// Summary reflects the user's scope (independent of search/mode filter)
+	// Summary reflects the user's scope (independent of search/filters)
 	summaryQuery := `
 		SELECT
 			COUNT(*)::int AS total,
+			COUNT(*) FILTER (WHERE is_active = TRUE AND (expires_at IS NULL OR expires_at > NOW()))::int AS active_count,
+			COUNT(*) FILTER (WHERE is_active = FALSE)::int AS inactive_count,
+			COUNT(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at <= NOW())::int AS expired_count,
+			COUNT(*) FILTER (WHERE password_hash IS NOT NULL AND password_hash <> '')::int AS protected_count,
 			COUNT(*) FILTER (WHERE mode = 'auto')::int AS auto_count,
 			COUNT(*) FILTER (WHERE mode = 'custom')::int AS custom_count,
 			COALESCE(SUM(clicks), 0)::bigint AS clicks
 		FROM short_urls
 	`
 	var summaryArgs []any
-	if strings.TrimSpace(filter.UserID) != "" {
+	if userID != "" {
 		summaryQuery += ` WHERE user_id = $1`
-		summaryArgs = append(summaryArgs, strings.TrimSpace(filter.UserID))
+		summaryArgs = append(summaryArgs, userID)
 	}
 
 	var summary URLSummary
 	if err := r.pool.QueryRow(ctx, summaryQuery, summaryArgs...).Scan(
 		&summary.Total,
+		&summary.Active,
+		&summary.Inactive,
+		&summary.Expired,
+		&summary.Protected,
 		&summary.Auto,
 		&summary.Custom,
 		&summary.Clicks,
 	); err != nil {
 		return nil, URLSummary{}, fmt.Errorf("summarize short urls: %w", err)
 	}
+	summary.Filtered = filteredCount
 
 	return urls, summary, nil
+}
+
+func (r *PostgresRepository) Update(ctx context.Context, id string, params LinkUpdateParams) (ShortURL, error) {
+	setClauses := []string{
+		"original_url = $2",
+		"normalized_url = $3",
+		"code = $4",
+		"mode = $5",
+		"updated_at = NOW()",
+	}
+	args := []any{
+		id,
+		params.OriginalURL,
+		params.NormalizedURL,
+		params.Code,
+		string(params.Mode),
+	}
+
+	if params.UpdateExpiresAt {
+		args = append(args, params.ExpiresAt)
+		setClauses = append(setClauses, fmt.Sprintf("expires_at = $%d", len(args)))
+	}
+	if params.UpdatePassword {
+		args = append(args, params.PasswordHash)
+		setClauses = append(setClauses, fmt.Sprintf("password_hash = $%d", len(args)))
+	}
+	if params.UpdateRedirect {
+		args = append(args, params.RedirectCode)
+		setClauses = append(setClauses, fmt.Sprintf("redirect_code = $%d", len(args)))
+	}
+
+	query := `
+		UPDATE short_urls
+		SET ` + strings.Join(setClauses, ", ") + `
+		WHERE id = $1
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, args...))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ShortURL{}, ErrCodeTaken
+		}
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("update short url: %w", err)
+	}
+	return item, nil
+}
+
+func (r *PostgresRepository) SetActive(ctx context.Context, id string, isActive bool) (ShortURL, error) {
+	const query = `
+		UPDATE short_urls
+		SET is_active = $2,
+			updated_at = NOW()
+		WHERE id = $1
+		RETURNING ` + shortURLSelectColumns
+
+	item, err := scanShortURL(r.pool.QueryRow(ctx, query, id, isActive))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return ShortURL{}, ErrNotFound
+		}
+		return ShortURL{}, fmt.Errorf("set short url active: %w", err)
+	}
+	return item, nil
 }
 
 func (r *PostgresRepository) DeleteByID(ctx context.Context, id string) error {
@@ -259,6 +515,7 @@ func (r *PostgresRepository) ResolveAndIncrementClicks(ctx context.Context, code
 			updated_at = NOW(),
 			last_accessed_at = NOW()
 		WHERE LOWER(code) = LOWER($1)
+			AND is_active = TRUE
 			AND (expires_at IS NULL OR expires_at > NOW())
 			AND password_hash IS NULL
 		RETURNING ` + shortURLSelectColumns
@@ -280,6 +537,7 @@ func (r *PostgresRepository) IncrementClicksIfNotExpired(ctx context.Context, co
 			updated_at = NOW(),
 			last_accessed_at = NOW()
 		WHERE LOWER(code) = LOWER($1)
+			AND is_active = TRUE
 			AND (expires_at IS NULL OR expires_at > NOW())
 		RETURNING ` + shortURLSelectColumns
 

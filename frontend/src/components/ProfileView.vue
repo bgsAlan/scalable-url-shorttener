@@ -11,9 +11,10 @@ import {
 import PasswordInput from './PasswordInput.vue'
 import RoleBadge from './RoleBadge.vue'
 import AccessManagementPanel from './AccessManagementPanel.vue'
+import LinkManagementPanel from './LinkManagementPanel.vue'
 import UrlShortenerPanel from './UrlShortenerPanel.vue'
 
-type ProfileTab = 'shortener' | 'profile' | 'password' | 'access' | 'account'
+type ProfileTab = 'shortener' | 'links' | 'profile' | 'password' | 'access' | 'account'
 
 const props = withDefaults(
     defineProps<{
@@ -370,9 +371,11 @@ async function handleDeleteAccount() {
         <section
             class="card-elevated w-full p-5 sm:p-7"
             :class="
-                activeTab === 'access' || activeTab === 'shortener'
-                    ? 'max-w-4xl'
-                    : 'max-w-xl'
+                activeTab === 'links'
+                    ? 'max-w-6xl'
+                    : activeTab === 'access' || activeTab === 'shortener'
+                        ? 'max-w-4xl'
+                        : 'max-w-xl'
             "
         >
 
@@ -392,6 +395,18 @@ async function handleDeleteAccount() {
                     @click="switchTab('shortener')"
                 >
                     Shortener
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="activeTab === 'links'"
+                    class="tab-btn"
+                    :class="
+                        activeTab === 'links' ? 'tab-btn-active' : 'tab-btn-inactive'
+                    "
+                    @click="switchTab('links')"
+                >
+                    Links
                 </button>
                 <button
                     type="button"
@@ -455,6 +470,16 @@ async function handleDeleteAccount() {
             <UrlShortenerPanel
                 v-if="activeTab === 'shortener'"
                 :current-user="user"
+            />
+
+            <!-- Tab: View All Links -->
+            <LinkManagementPanel
+                v-else-if="activeTab === 'links'"
+                :current-user="user"
+                @error="(msg) => { clearStatus(); errorMessage = msg }"
+                @success="(msg) => { clearStatus(); successMessage = msg }"
+                @clear-status="clearStatus"
+                @go-shortener="switchTab('shortener')"
             />
 
             <!-- Tab: Profil (View & Update) -->

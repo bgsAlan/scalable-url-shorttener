@@ -1,6 +1,7 @@
 package shortener
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -30,6 +31,13 @@ const (
 	LinkPasswordCost      = 10
 
 	DefaultRedirectCode = 302
+
+	DefaultPage     = 1
+	DefaultPageSize = 20
+	MaxPageSize     = 100
+
+	DefaultSortBy  = "created_at"
+	DefaultSortDir = "desc"
 )
 
 type Mode string
@@ -48,6 +56,7 @@ const (
 var (
 	ErrNotFound            = errors.New("short URL tidak ditemukan")
 	ErrExpired             = errors.New("short URL sudah kedaluwarsa")
+	ErrLinkInactive        = errors.New("short URL sedang dinonaktifkan")
 	ErrPasswordRequired    = errors.New("short URL ini dilindungi password")
 	ErrInvalidPassword     = errors.New("password short URL tidak sesuai")
 	ErrInvalidRedirectCode = errors.New("kode redirect tidak valid. Gunakan 301, 302, atau 307")
@@ -59,9 +68,17 @@ var (
 	ErrGuestLimitReached   = errors.New("batas generate untuk Guest telah tercapai (maksimal 5 kali). Silakan masuk atau daftar akun untuk membuat short URL tanpa batas")
 )
 
+type LinkOwner struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Email    string `json:"email"`
+	FullName string `json:"fullName"`
+}
+
 type ShortURL struct {
 	ID                 string      `json:"id"`
 	UserID             *string     `json:"userId,omitempty"`
+	Owner              *LinkOwner  `json:"owner,omitempty"`
 	Code               string      `json:"code"`
 	OriginalURL        string      `json:"originalUrl"`
 	NormalizedURL      string      `json:"normalizedUrl"`
@@ -74,6 +91,8 @@ type ShortURL struct {
 	LastStatusError    *string     `json:"lastStatusError,omitempty"`
 	LastResponseTimeMs *int        `json:"lastResponseTimeMs,omitempty"`
 	ExpiresAt          *time.Time  `json:"expiresAt,omitempty"`
+	IsExpired          bool        `json:"isExpired"`
+	IsActive           bool        `json:"isActive"`
 	PasswordHash       *string     `json:"-"`
 	HasPassword        bool        `json:"hasPassword"`
 	RedirectCode       int         `json:"redirectCode"`
@@ -108,10 +127,29 @@ type LinkStatusResponse struct {
 }
 
 type URLSummary struct {
-	Total  int   `json:"total"`
-	Auto   int   `json:"auto"`
-	Custom int   `json:"custom"`
-	Clicks int64 `json:"clicks"`
+	Total     int   `json:"total"`
+	Active    int   `json:"active"`
+	Inactive  int   `json:"inactive"`
+	Expired   int   `json:"expired"`
+	Protected int   `json:"protected"`
+	Auto      int   `json:"auto"`
+	Custom    int   `json:"custom"`
+	Clicks    int64 `json:"clicks"`
+	Filtered  int   `json:"filtered"`
+}
+
+type Pagination struct {
+	Page       int  `json:"page"`
+	PageSize   int  `json:"pageSize"`
+	TotalItems int  `json:"totalItems"`
+	TotalPages int  `json:"totalPages"`
+	HasNext    bool `json:"hasNext"`
+	HasPrev    bool `json:"hasPrev"`
+}
+
+type SortInfo struct {
+	By  string `json:"by"`
+	Dir string `json:"dir"`
 }
 
 type CreateRequest struct {
@@ -124,6 +162,58 @@ type CreateRequest struct {
 	ExpiresAt          *string `json:"expiresAt,omitempty"`    // RFC3339, null/kosong = tidak kedaluwarsa
 	Password           *string `json:"password,omitempty"`     // null/kosong = publik (tanpa password)
 	RedirectCode       int     `json:"redirectCode,omitempty"` // 0 = default 302; boleh 301, 302, atau 307
+}
+
+// PatchString membedakan field JSON yang tidak dikirim (Set=false)
+// dari field yang dikirim bernilai null atau string (Set=true).
+type PatchString struct {
+	Set   bool
+	Value *string
+}
+
+func (p *PatchString) UnmarshalJSON(data []byte) error {
+	p.Set = true
+	if string(data) == "null" {
+		p.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	p.Value = &s
+	return nil
+}
+
+type UpdateLinkRequest struct {
+	OriginalURL  *string     `json:"originalUrl,omitempty"`
+	CustomAlias  *string     `json:"customAlias,omitempty"`
+	ExpiresAt    PatchString `json:"expiresAt"`
+	Password     PatchString `json:"password"`
+	RedirectCode *int        `json:"redirectCode,omitempty"`
+}
+
+type UpdateLinkResponse struct {
+	Message string   `json:"message"`
+	URL     ShortURL `json:"url"`
+}
+
+type LinkUpdateParams struct {
+	OriginalURL     string
+	NormalizedURL   string
+	Code            string
+	Mode            Mode
+	UpdateExpiresAt bool
+	ExpiresAt       *time.Time
+	UpdatePassword  bool
+	PasswordHash    *string
+	UpdateRedirect  bool
+	RedirectCode    int
+}
+
+type SetActiveResponse struct {
+	Message string   `json:"message"`
+	URL     ShortURL `json:"url"`
 }
 
 type UpdateRedirectCodeRequest struct {
@@ -202,14 +292,21 @@ type ResolveResponse struct {
 	Clicks          int64      `json:"clicks"`
 	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
 	IsExpired       bool       `json:"isExpired"`
+	IsActive        bool       `json:"isActive"`
 	HasPassword     bool       `json:"hasPassword"`
 	CreatedAt       time.Time  `json:"createdAt"`
 	RedirectPath    string     `json:"redirectPath"`
 }
 
 type ListResponse struct {
-	URLs    []ShortURL `json:"urls"`
-	Summary URLSummary `json:"summary"`
+	URLs       []ShortURL `json:"urls"`
+	Summary    URLSummary `json:"summary"`
+	Pagination Pagination `json:"pagination"`
+	Sort       SortInfo   `json:"sort"`
+}
+
+type DetailResponse struct {
+	URL ShortURL `json:"url"`
 }
 
 type MessageResponse struct {
@@ -252,9 +349,29 @@ type guestLimitErrorResponse struct {
 }
 
 type ListFilter struct {
-	UserID     string // Empty means all users (admin scope=all)
-	Search     string
-	ModeFilter string
+	UserID       string // Empty means all users (admin scope=all)
+	Search       string
+	ModeFilter   string // "" | "auto" | "custom"
+	StatusFilter string // "" | "active" | "expired" | "protected" | "public"
+	LinkStatus   string // "" | "active" | "redirect" | "broken" | "timeout" | "unreachable" | "unsafe" | "unchecked"
+	RedirectCode int    // 0 means any; otherwise 301 | 302 | 307
+	SortBy       string // created_at | updated_at | clicks | code | expires_at | last_accessed_at
+	SortDir      string // asc | desc
+	Page         int
+	PageSize     int
+}
+
+type ListQuery struct {
+	Search       string
+	Mode         string
+	Scope        string
+	Status       string
+	LinkStatus   string
+	RedirectCode int
+	SortBy       string
+	SortDir      string
+	Page         int
+	PageSize     int
 }
 
 // IsValidRedirectCode memeriksa apakah HTTP redirect status code didukung (301, 302, atau 307).

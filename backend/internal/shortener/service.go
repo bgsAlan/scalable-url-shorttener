@@ -707,8 +707,68 @@ func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, 
 	}
 }
 
-func (s *Service) List(ctx context.Context, actorID string, actorRole auth.Role, search, modeFilter, scope string) (ListResponse, error) {
-	modeClean := strings.ToLower(strings.TrimSpace(modeFilter))
+func normalizeSortBy(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "created_at", "createdat":
+		return "created_at", true
+	case "updated_at", "updatedat":
+		return "updated_at", true
+	case "clicks":
+		return "clicks", true
+	case "code":
+		return "code", true
+	case "expires_at", "expiresat":
+		return "expires_at", true
+	case "last_accessed_at", "lastaccessedat":
+		return "last_accessed_at", true
+	default:
+		return "", false
+	}
+}
+
+func normalizeSortDir(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "desc":
+		return "desc", true
+	case "asc":
+		return "asc", true
+	default:
+		return "", false
+	}
+}
+
+func isValidListLinkStatus(status string) bool {
+	switch status {
+	case "", "unchecked",
+		string(LinkStatusActive),
+		string(LinkStatusRedirect),
+		string(LinkStatusBroken),
+		string(LinkStatusTimeout),
+		string(LinkStatusUnreachable),
+		string(LinkStatusUnsafe):
+		return true
+	default:
+		return false
+	}
+}
+
+func buildPagination(page, pageSize, totalItems int) Pagination {
+	totalPages := 0
+	if totalItems > 0 {
+		totalPages = (totalItems + pageSize - 1) / pageSize
+	}
+	return Pagination{
+		Page:       page,
+		PageSize:   pageSize,
+		TotalItems: totalItems,
+		TotalPages: totalPages,
+		HasNext:    totalPages > 0 && page < totalPages,
+		HasPrev:    page > 1,
+	}
+}
+
+func (s *Service) List(ctx context.Context, actorID string, actorRole auth.Role, query ListQuery) (ListResponse, error) {
+	modeClean := strings.ToLower(strings.TrimSpace(query.Mode))
 	if modeClean != "" && modeClean != string(ModeAuto) && modeClean != string(ModeCustom) {
 		return ListResponse{}, &auth.ValidationError{
 			Message: "Filter mode tidak valid.",
@@ -716,24 +776,283 @@ func (s *Service) List(ctx context.Context, actorID string, actorRole auth.Role,
 		}
 	}
 
+	statusClean := strings.ToLower(strings.TrimSpace(query.Status))
+	switch statusClean {
+	case "", "active", "inactive", "expired", "protected", "public":
+	default:
+		return ListResponse{}, &auth.ValidationError{
+			Message: "Filter status tidak valid.",
+			Fields:  map[string]string{"status": "Filter status hanya mendukung active, inactive, expired, protected, atau public."},
+		}
+	}
+
+	linkStatusClean := strings.ToLower(strings.TrimSpace(query.LinkStatus))
+	if !isValidListLinkStatus(linkStatusClean) {
+		return ListResponse{}, &auth.ValidationError{
+			Message: "Filter linkStatus tidak valid.",
+			Fields:  map[string]string{"linkStatus": "Filter linkStatus hanya mendukung active, redirect, broken, timeout, unreachable, unsafe, atau unchecked."},
+		}
+	}
+
+	if query.RedirectCode != 0 && !IsValidRedirectCode(query.RedirectCode) {
+		return ListResponse{}, &auth.ValidationError{
+			Message: "Filter redirectCode tidak valid. Gunakan 301, 302, atau 307.",
+			Fields:  map[string]string{"redirectCode": "Filter redirectCode hanya mendukung 301, 302, atau 307."},
+		}
+	}
+
+	sortBy, ok := normalizeSortBy(query.SortBy)
+	if !ok {
+		return ListResponse{}, &auth.ValidationError{
+			Message: "Parameter sortBy tidak valid.",
+			Fields:  map[string]string{"sortBy": "Parameter sortBy hanya mendukung created_at, updated_at, clicks, code, expires_at, atau last_accessed_at."},
+		}
+	}
+
+	sortDir, ok := normalizeSortDir(query.SortDir)
+	if !ok {
+		return ListResponse{}, &auth.ValidationError{
+			Message: "Parameter sortDir tidak valid.",
+			Fields:  map[string]string{"sortDir": "Parameter sortDir hanya mendukung asc atau desc."},
+		}
+	}
+
+	page := query.Page
+	if page == 0 {
+		page = DefaultPage
+	}
+	if page < 1 {
+		return ListResponse{}, &auth.ValidationError{
+			Message: "Parameter page minimal 1.",
+			Fields:  map[string]string{"page": "Parameter page minimal 1."},
+		}
+	}
+
+	pageSize := query.PageSize
+	if pageSize == 0 {
+		pageSize = DefaultPageSize
+	}
+	if pageSize < 1 || pageSize > MaxPageSize {
+		return ListResponse{}, &auth.ValidationError{
+			Message: fmt.Sprintf("Parameter pageSize harus di antara 1 sampai %d.", MaxPageSize),
+			Fields:  map[string]string{"pageSize": fmt.Sprintf("Parameter pageSize harus di antara 1 sampai %d.", MaxPageSize)},
+		}
+	}
+
 	filterUserID := actorID
-	if actorRole == auth.RoleAdmin && strings.EqualFold(strings.TrimSpace(scope), "all") {
+	if actorRole == auth.RoleAdmin && strings.EqualFold(strings.TrimSpace(query.Scope), "all") {
 		filterUserID = ""
 	}
 
 	urls, summary, err := s.repo.List(ctx, ListFilter{
-		UserID:     filterUserID,
-		Search:     search,
-		ModeFilter: modeClean,
+		UserID:       filterUserID,
+		Search:       query.Search,
+		ModeFilter:   modeClean,
+		StatusFilter: statusClean,
+		LinkStatus:   linkStatusClean,
+		RedirectCode: query.RedirectCode,
+		SortBy:       sortBy,
+		SortDir:      sortDir,
+		Page:         page,
+		PageSize:     pageSize,
 	})
 	if err != nil {
 		return ListResponse{}, err
 	}
 
+	if urls == nil {
+		urls = []ShortURL{}
+	}
+
 	return ListResponse{
-		URLs:    urls,
-		Summary: summary,
+		URLs:       urls,
+		Summary:    summary,
+		Pagination: buildPagination(page, pageSize, summary.Filtered),
+		Sort: SortInfo{
+			By:  sortBy,
+			Dir: sortDir,
+		},
 	}, nil
+}
+
+func (s *Service) GetByID(ctx context.Context, actorID string, actorRole auth.Role, targetID string) (DetailResponse, error) {
+	trimmedID := strings.TrimSpace(targetID)
+	if trimmedID == "" {
+		return DetailResponse{}, ErrNotFound
+	}
+	data, err := s.repo.FindByIDWithOwner(ctx, trimmedID)
+	if err != nil {
+		return DetailResponse{}, err
+	}
+	if actorRole != auth.RoleAdmin {
+		if data.UserID == nil || *data.UserID != actorID {
+			return DetailResponse{}, ErrForbidden
+		}
+	}
+	data.IsExpired = IsExpired(data.ExpiresAt, time.Now().UTC())
+	return DetailResponse{URL: data}, nil
+}
+
+// Update memperbarui field short URL (originalUrl, customAlias, expiresAt, password, redirectCode)
+// secara atomik. Hanya pemilik link atau admin yang diizinkan.
+func (s *Service) Update(ctx context.Context, actorID string, actorRole auth.Role, targetID string, req UpdateLinkRequest, requestHost string) (ShortURL, error) {
+	trimmedID := strings.TrimSpace(targetID)
+	if trimmedID == "" {
+		return ShortURL{}, ErrNotFound
+	}
+
+	item, err := s.repo.FindByID(ctx, trimmedID)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	if actorRole != auth.RoleAdmin && (item.UserID == nil || *item.UserID != actorID) {
+		return ShortURL{}, ErrForbidden
+	}
+
+	hasChanges := req.OriginalURL != nil ||
+		req.CustomAlias != nil ||
+		req.ExpiresAt.Set ||
+		req.Password.Set ||
+		req.RedirectCode != nil
+	if !hasChanges {
+		return ShortURL{}, &auth.ValidationError{
+			Message: "Tidak ada perubahan yang dikirim.",
+		}
+	}
+
+	params := LinkUpdateParams{
+		OriginalURL:   item.OriginalURL,
+		NormalizedURL: item.NormalizedURL,
+		Code:          item.Code,
+		Mode:          item.Mode,
+	}
+
+	if req.OriginalURL != nil {
+		normalizedURL, err := s.ValidateOriginalURL(*req.OriginalURL, requestHost)
+		if err != nil {
+			return ShortURL{}, &auth.ValidationError{
+				Message: err.Error(),
+				Fields:  map[string]string{"originalUrl": err.Error()},
+			}
+		}
+		params.OriginalURL = strings.TrimSpace(*req.OriginalURL)
+		params.NormalizedURL = normalizedURL
+	}
+
+	if req.CustomAlias != nil {
+		trimmedAlias := strings.TrimSpace(*req.CustomAlias)
+		if trimmedAlias == "" {
+			msg := "Custom alias tidak boleh kosong."
+			return ShortURL{}, &auth.ValidationError{
+				Message: msg,
+				Fields:  map[string]string{"customAlias": msg},
+			}
+		}
+
+		if !strings.EqualFold(trimmedAlias, item.Code) {
+			check, err := s.CheckAlias(ctx, trimmedAlias)
+			if err != nil {
+				return ShortURL{}, err
+			}
+			if !check.Available {
+				switch check.Status {
+				case "reserved", "taken":
+					return ShortURL{}, &CollisionError{
+						Message:     check.Error,
+						Field:       "customAlias",
+						Reason:      check.Status,
+						Suggestions: check.Suggestions,
+					}
+				default:
+					return ShortURL{}, &auth.ValidationError{
+						Message: check.Error,
+						Fields:  map[string]string{"customAlias": check.Error},
+					}
+				}
+			}
+			params.Code = check.Alias
+			params.Mode = ModeCustom
+		} else {
+			params.Code = trimmedAlias
+		}
+	}
+
+	if req.ExpiresAt.Set {
+		expiresAt, err := ParseAndValidateExpiration(req.ExpiresAt.Value, time.Now().UTC())
+		if err != nil {
+			return ShortURL{}, &auth.ValidationError{
+				Message: err.Error(),
+				Fields:  map[string]string{"expiresAt": err.Error()},
+			}
+		}
+		params.UpdateExpiresAt = true
+		params.ExpiresAt = expiresAt
+	}
+
+	if req.Password.Set {
+		hash, err := ValidateAndHashLinkPassword(req.Password.Value)
+		if err != nil {
+			return ShortURL{}, &auth.ValidationError{
+				Message: err.Error(),
+				Fields:  map[string]string{"password": err.Error()},
+			}
+		}
+		params.UpdatePassword = true
+		params.PasswordHash = hash
+	}
+
+	if req.RedirectCode != nil {
+		normalized, err := NormalizeRedirectCode(*req.RedirectCode)
+		if err != nil {
+			return ShortURL{}, &auth.ValidationError{
+				Message: err.Error(),
+				Fields:  map[string]string{"redirectCode": err.Error()},
+			}
+		}
+		params.UpdateRedirect = true
+		params.RedirectCode = normalized
+	}
+
+	updated, err := s.repo.Update(ctx, item.ID, params)
+	if err != nil {
+		if errors.Is(err, ErrCodeTaken) {
+			suggestions, _ := s.SuggestAlternativeAliases(ctx, params.Code, 3)
+			return ShortURL{}, &CollisionError{
+				Message:     fmt.Sprintf("Alias %q sudah digunakan oleh tautan lain (collision).", params.Code),
+				Field:       "customAlias",
+				Reason:      "taken",
+				Suggestions: suggestions,
+			}
+		}
+		return ShortURL{}, err
+	}
+
+	return updated, nil
+}
+
+// SetActive mengaktifkan atau menonaktifkan short URL (idempotent; hanya pemilik atau admin).
+func (s *Service) SetActive(ctx context.Context, actorID string, actorRole auth.Role, targetID string, isActive bool) (ShortURL, error) {
+	trimmedID := strings.TrimSpace(targetID)
+	if trimmedID == "" {
+		return ShortURL{}, ErrNotFound
+	}
+
+	item, err := s.repo.FindByID(ctx, trimmedID)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	if actorRole != auth.RoleAdmin && (item.UserID == nil || *item.UserID != actorID) {
+		return ShortURL{}, ErrForbidden
+	}
+
+	if item.IsActive == isActive {
+		item.IsExpired = IsExpired(item.ExpiresAt, time.Now().UTC())
+		return item, nil
+	}
+
+	return s.repo.SetActive(ctx, item.ID, isActive)
 }
 
 func (s *Service) Delete(ctx context.Context, actorID string, actorRole auth.Role, targetID string) error {
@@ -924,6 +1243,10 @@ func (s *Service) UnlockByCode(ctx context.Context, code string, password string
 		return UnlockResponse{}, err
 	}
 
+	if !item.IsActive {
+		return UnlockResponse{}, ErrLinkInactive
+	}
+
 	if IsExpired(item.ExpiresAt, time.Now().UTC()) {
 		return UnlockResponse{}, ErrExpired
 	}
@@ -989,6 +1312,7 @@ func (s *Service) ResolveByCode(ctx context.Context, code string) (ResolveRespon
 			Clicks:          item.Clicks,
 			ExpiresAt:       item.ExpiresAt,
 			IsExpired:       expired,
+			IsActive:        item.IsActive,
 			HasPassword:     item.HasPassword,
 			CreatedAt:       item.CreatedAt,
 			RedirectPath:    "/s/" + item.Code,
@@ -1004,6 +1328,7 @@ func (s *Service) ResolveByCode(ctx context.Context, code string) (ResolveRespon
 		Clicks:          item.Clicks,
 		ExpiresAt:       item.ExpiresAt,
 		IsExpired:       expired,
+		IsActive:        item.IsActive,
 		HasPassword:     item.HasPassword,
 		CreatedAt:       item.CreatedAt,
 		RedirectPath:    "/s/" + item.Code,
@@ -1062,6 +1387,9 @@ func (s *Service) ResolveForHead(ctx context.Context, code string) (ShortURL, er
 		return ShortURL{}, err
 	}
 
+	if !item.IsActive {
+		return ShortURL{}, ErrLinkInactive
+	}
 	if IsExpired(item.ExpiresAt, time.Now().UTC()) {
 		return ShortURL{}, ErrExpired
 	}
@@ -1091,6 +1419,9 @@ func (s *Service) ResolveForRedirect(ctx context.Context, code string) (ShortURL
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			if existing, findErr := s.repo.FindByCode(ctx, normalized); findErr == nil {
+				if !existing.IsActive {
+					return ShortURL{}, ErrLinkInactive
+				}
 				if IsExpired(existing.ExpiresAt, time.Now().UTC()) {
 					return ShortURL{}, ErrExpired
 				}

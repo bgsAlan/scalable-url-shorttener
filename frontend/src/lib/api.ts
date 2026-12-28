@@ -252,9 +252,48 @@ export type LinkStatus =
     | 'unreachable'
     | 'unsafe'
 
+export type LinkStateFilter =
+    | ''
+    | 'active'
+    | 'inactive'
+    | 'expired'
+    | 'protected'
+    | 'public'
+export type LinkHealthFilter = '' | LinkStatus | 'unchecked'
+export type LinkSortBy =
+    | 'created_at'
+    | 'updated_at'
+    | 'clicks'
+    | 'code'
+    | 'expires_at'
+    | 'last_accessed_at'
+export type LinkSortDir = 'asc' | 'desc'
+
+export interface LinkOwner {
+    id: string
+    username: string
+    email: string
+    fullName: string
+}
+
+export interface PaginationMeta {
+    page: number
+    pageSize: number
+    totalItems: number
+    totalPages: number
+    hasNext: boolean
+    hasPrev: boolean
+}
+
+export interface SortMeta {
+    by: LinkSortBy
+    dir: LinkSortDir
+}
+
 export interface ShortUrlItem {
     id: string
     userId?: string
+    owner?: LinkOwner
     code: string
     originalUrl: string
     normalizedUrl: string
@@ -267,6 +306,8 @@ export interface ShortUrlItem {
     lastStatusError?: string
     lastResponseTimeMs?: number
     expiresAt?: string
+    isExpired?: boolean
+    isActive?: boolean
     hasPassword?: boolean
     redirectCode?: RedirectCode
     lastAccessedAt?: string
@@ -276,9 +317,14 @@ export interface ShortUrlItem {
 
 export interface ShortUrlSummary {
     total: number
+    active?: number
+    inactive?: number
+    expired?: number
+    protected?: number
     auto: number
     custom: number
     clicks: number
+    filtered?: number
 }
 
 export interface CreateShortUrlApiPayload {
@@ -304,6 +350,24 @@ export interface UpdatePasswordResponse {
 }
 
 export interface UpdateRedirectCodeResponse {
+    message: string
+    url: ShortUrlItem
+}
+
+export interface UpdateShortUrlPayload {
+    originalUrl?: string
+    customAlias?: string
+    expiresAt?: string | null
+    password?: string | null
+    redirectCode?: RedirectCode
+}
+
+export interface UpdateShortUrlResponse {
+    message: string
+    url: ShortUrlItem
+}
+
+export interface SetLinkActiveResponse {
     message: string
     url: ShortUrlItem
 }
@@ -347,6 +411,12 @@ export interface GenerateCodeApiResponse {
 export interface ListShortUrlsApiResponse {
     urls: ShortUrlItem[]
     summary: ShortUrlSummary
+    pagination?: PaginationMeta
+    sort?: SortMeta
+}
+
+export interface LinkDetailApiResponse {
+    url: ShortUrlItem
 }
 
 export function createShortUrlApi(
@@ -372,11 +442,22 @@ export function generateShortCodeApi(
     return request<GenerateCodeApiResponse>(`/api/urls/generate?${query.toString()}`)
 }
 
-export function listShortUrlsApi(params?: {
+export interface ListShortUrlsParams {
     search?: string
     mode?: '' | ShortCodeMode
     scope?: '' | 'all'
-}): Promise<ListShortUrlsApiResponse> {
+    status?: LinkStateFilter
+    linkStatus?: LinkHealthFilter
+    redirectCode?: '' | RedirectCode
+    sortBy?: LinkSortBy
+    sortDir?: LinkSortDir
+    page?: number
+    pageSize?: number
+}
+
+export function listShortUrlsApi(
+    params?: ListShortUrlsParams,
+): Promise<ListShortUrlsApiResponse> {
     const query = new URLSearchParams()
     if (params?.search?.trim()) {
         query.set('search', params.search.trim())
@@ -387,8 +468,61 @@ export function listShortUrlsApi(params?: {
     if (params?.scope === 'all') {
         query.set('scope', 'all')
     }
+    if (params?.status) {
+        query.set('status', params.status)
+    }
+    if (params?.linkStatus) {
+        query.set('linkStatus', params.linkStatus)
+    }
+    if (params?.redirectCode) {
+        query.set('redirectCode', String(params.redirectCode))
+    }
+    if (params?.sortBy) {
+        query.set('sortBy', params.sortBy)
+    }
+    if (params?.sortDir) {
+        query.set('sortDir', params.sortDir)
+    }
+    if (params?.page && params.page >= 1) {
+        query.set('page', String(params.page))
+    }
+    if (params?.pageSize && params.pageSize >= 1) {
+        query.set('pageSize', String(params.pageSize))
+    }
     const suffix = query.toString() ? `?${query.toString()}` : ''
     return request<ListShortUrlsApiResponse>(`/api/urls${suffix}`)
+}
+
+export function getShortUrlDetailApi(id: string): Promise<LinkDetailApiResponse> {
+    return request<LinkDetailApiResponse>(`/api/urls/${encodeURIComponent(id)}`)
+}
+
+export function updateShortUrlApi(
+    id: string,
+    payload: UpdateShortUrlPayload,
+): Promise<UpdateShortUrlResponse> {
+    return request<UpdateShortUrlResponse>(`/api/urls/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+    })
+}
+
+export function activateShortUrlApi(id: string): Promise<SetLinkActiveResponse> {
+    return request<SetLinkActiveResponse>(
+        `/api/urls/${encodeURIComponent(id)}/activate`,
+        {
+            method: 'POST',
+        },
+    )
+}
+
+export function deactivateShortUrlApi(id: string): Promise<SetLinkActiveResponse> {
+    return request<SetLinkActiveResponse>(
+        `/api/urls/${encodeURIComponent(id)}/deactivate`,
+        {
+            method: 'POST',
+        },
+    )
 }
 
 export function deleteShortUrlApi(id: string): Promise<{ message: string }> {
@@ -441,7 +575,7 @@ export function unlockShortUrlApi(
     password: string,
 ): Promise<UnlockShortUrlApiResponse> {
     return request<UnlockShortUrlApiResponse>(
-        `/api/urls/unlock/${encodeURIComponent(code.trim())}`,
+        `/api/urls/${encodeURIComponent(code.trim())}/unlock`,
         {
             method: 'POST',
             body: JSON.stringify({ password }),
@@ -462,6 +596,7 @@ export interface ResolveShortUrlApiResponse {
     clicks: number
     expiresAt?: string
     isExpired: boolean
+    isActive?: boolean
     hasPassword: boolean
     createdAt: string
     redirectPath: string

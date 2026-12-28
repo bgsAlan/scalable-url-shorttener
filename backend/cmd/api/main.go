@@ -196,6 +196,22 @@ func main() {
 		requireAuth(http.HandlerFunc(shortenerHandler.List)),
 	)
 	mux.Handle(
+		"GET /api/urls/{id}",
+		requireAuth(http.HandlerFunc(shortenerHandler.GetByID)),
+	)
+	mux.Handle(
+		"PUT /api/urls/{id}",
+		requireAuth(http.HandlerFunc(shortenerHandler.Update)),
+	)
+	mux.Handle(
+		"POST /api/urls/{id}/activate",
+		requireAuth(http.HandlerFunc(shortenerHandler.Activate)),
+	)
+	mux.Handle(
+		"POST /api/urls/{id}/deactivate",
+		requireAuth(http.HandlerFunc(shortenerHandler.Deactivate)),
+	)
+	mux.Handle(
 		"POST /api/urls/{id}/validate",
 		requireAuth(http.HandlerFunc(shortenerHandler.ValidateStatusByID)),
 	)
@@ -212,7 +228,7 @@ func main() {
 		requireAuth(http.HandlerFunc(shortenerHandler.UpdateRedirectCode)),
 	)
 	mux.Handle(
-		"POST /api/urls/unlock/{code}",
+		"POST /api/urls/{code}/unlock",
 		optionalAuth(http.HandlerFunc(shortenerHandler.Unlock)),
 	)
 	mux.Handle(

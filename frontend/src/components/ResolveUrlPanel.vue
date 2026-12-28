@@ -78,10 +78,12 @@ const resolvedFullShortUrl = computed(() =>
 )
 
 const isUnsafe = computed(() => linkStatus.value?.status === 'unsafe')
+const isInactive = computed(() => resolved.value?.isActive === false)
 const isExpired = computed(() => Boolean(resolved.value?.isExpired))
 const isLocked = computed(
     () =>
         Boolean(resolved.value?.hasPassword) &&
+        !isInactive.value &&
         !isExpired.value &&
         !unlocked.value,
 )
@@ -108,6 +110,9 @@ const showFinalUrl = computed(
 )
 
 const cardToneClass = computed(() => {
+    if (isInactive.value) {
+        return 'border-slate-300 bg-gradient-to-br from-slate-100/90 to-white'
+    }
     if (isExpired.value) {
         return 'border-red-200/90 bg-gradient-to-br from-red-50/80 to-white'
     }
@@ -239,7 +244,7 @@ async function copyShortLink() {
 }
 
 async function handleUnlock() {
-    if (!resolved.value || isExpired.value || unlocking.value) return
+    if (!resolved.value || isInactive.value || isExpired.value || unlocking.value) return
     const trimmed = unlockPassword.value.trim()
     if (!trimmed) {
         unlockError.value = 'Masukkan password terlebih dahulu.'
@@ -269,7 +274,14 @@ async function handleUnlock() {
 }
 
 function handleRedirectClick() {
-    if (!resolved.value || isUnsafe.value || isExpired.value || isLocked.value) return
+    if (
+        !resolved.value ||
+        isUnsafe.value ||
+        isInactive.value ||
+        isExpired.value ||
+        isLocked.value
+    )
+        return
     if (unlocked.value) return
     emit('redirected', resolved.value.code)
     if (refreshTimer) clearTimeout(refreshTimer)
@@ -331,7 +343,14 @@ function handleRedirectClick() {
                 <div class="min-w-0 space-y-1.5">
                     <div class="flex flex-wrap items-center gap-2">
                         <span
-                            v-if="isExpired"
+                            v-if="isInactive"
+                            class="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700"
+                        >
+                            <span class="h-1.5 w-1.5 rounded-full bg-slate-500" aria-hidden="true" />
+                            Nonaktif
+                        </span>
+                        <span
+                            v-else-if="isExpired"
                             class="inline-flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-xs font-semibold text-red-700"
                         >
                             <span class="h-1.5 w-1.5 rounded-full bg-red-500" aria-hidden="true" />
@@ -448,7 +467,13 @@ function handleRedirectClick() {
                         {{ copied ? 'Tersalin!' : 'Salin' }}
                     </button>
                     <span
-                        v-if="isExpired"
+                        v-if="isInactive"
+                        class="cursor-not-allowed rounded-xl bg-slate-200 px-5 py-2.5 text-xs font-semibold text-slate-700"
+                    >
+                        Nonaktif
+                    </span>
+                    <span
+                        v-else-if="isExpired"
                         class="cursor-not-allowed rounded-xl bg-red-100 px-5 py-2.5 text-xs font-semibold text-red-700"
                     >
                         Kedaluwarsa
@@ -520,7 +545,13 @@ function handleRedirectClick() {
             </form>
 
             <p
-                v-if="isExpired"
+                v-if="isInactive"
+                class="rounded-xl border border-slate-300 bg-slate-100/90 px-3.5 py-2 text-xs text-slate-700"
+            >
+                Tautan ini sedang dinonaktifkan oleh pemilik atau administrator dan sementara tidak mengarahkan pengunjung.
+            </p>
+            <p
+                v-else-if="isExpired"
                 class="rounded-xl border border-red-200 bg-red-50/90 px-3.5 py-2 text-xs text-red-700"
             >
                 Tautan ini sudah kedaluwarsa pada {{ formatExpirationDate(resolved.expiresAt) }} dan tidak lagi mengarahkan pengunjung.

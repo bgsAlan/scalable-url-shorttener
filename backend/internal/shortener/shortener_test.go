@@ -48,6 +48,7 @@ func newMemoryRepo(seed ...ShortURL) *memoryRepo {
 		if s.RedirectCode == 0 {
 			s.RedirectCode = DefaultRedirectCode
 		}
+		s.IsActive = true
 		s.HasPassword = s.PasswordHash != nil && *s.PasswordHash != ""
 		m.items[s.ID] = s
 		m.byCode[strings.ToLower(s.Code)] = s.ID
@@ -69,6 +70,7 @@ func (m *memoryRepo) Create(_ context.Context, item ShortURL) (ShortURL, error) 
 	item.ID = fmt.Sprintf("url-%d", m.nextSeq)
 	item.CreatedAt = now
 	item.UpdatedAt = now
+	item.IsActive = true
 	if item.RedirectCode == 0 {
 		item.RedirectCode = DefaultRedirectCode
 	}
@@ -105,10 +107,23 @@ func (m *memoryRepo) FindByID(_ context.Context, id string) (ShortURL, error) {
 	return item, nil
 }
 
+func (m *memoryRepo) FindByIDWithOwner(_ context.Context, id string) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.items[id]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
+	item.IsExpired = IsExpired(item.ExpiresAt, time.Now().UTC())
+	return item, nil
+}
+
 func (m *memoryRepo) List(_ context.Context, filter ListFilter) ([]ShortURL, URLSummary, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	now := time.Now().UTC()
 	query := strings.ToLower(strings.TrimSpace(filter.Search))
 	out := make([]ShortURL, 0)
 	var summary URLSummary
@@ -117,7 +132,22 @@ func (m *memoryRepo) List(_ context.Context, filter ListFilter) ([]ShortURL, URL
 		if filter.UserID != "" && (item.UserID == nil || *item.UserID != filter.UserID) {
 			continue
 		}
+		item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
+		item.IsExpired = IsExpired(item.ExpiresAt, now)
+
 		summary.Total++
+		if item.IsExpired {
+			summary.Expired++
+		}
+		if !item.IsActive {
+			summary.Inactive++
+		}
+		if item.IsActive && !item.IsExpired {
+			summary.Active++
+		}
+		if item.HasPassword {
+			summary.Protected++
+		}
 		if item.Mode == ModeCustom {
 			summary.Custom++
 		} else {
@@ -128,19 +158,181 @@ func (m *memoryRepo) List(_ context.Context, filter ListFilter) ([]ShortURL, URL
 		if filter.ModeFilter != "" && string(item.Mode) != filter.ModeFilter {
 			continue
 		}
+		switch filter.StatusFilter {
+		case "active":
+			if !item.IsActive || item.IsExpired {
+				continue
+			}
+		case "inactive":
+			if item.IsActive {
+				continue
+			}
+		case "expired":
+			if !item.IsExpired {
+				continue
+			}
+		case "protected":
+			if !item.HasPassword {
+				continue
+			}
+		case "public":
+			if item.HasPassword {
+				continue
+			}
+		}
+		if filter.LinkStatus == "unchecked" {
+			if item.LastLinkStatus != nil {
+				continue
+			}
+		} else if filter.LinkStatus != "" {
+			if item.LastLinkStatus == nil || string(*item.LastLinkStatus) != filter.LinkStatus {
+				continue
+			}
+		}
+		if filter.RedirectCode != 0 && item.RedirectCode != filter.RedirectCode {
+			continue
+		}
 		if query != "" {
-			haystack := strings.ToLower(item.Code + " " + item.OriginalURL + " " + item.NormalizedURL)
-			if !strings.Contains(haystack, query) {
+			haystack := item.Code + " " + item.OriginalURL + " " + item.NormalizedURL
+			if filter.UserID == "" && item.Owner != nil {
+				haystack += " " + item.Owner.Username + " " + item.Owner.Email
+			}
+			if !strings.Contains(strings.ToLower(haystack), query) {
 				continue
 			}
 		}
 		out = append(out, item)
 	}
 
+	sortAsc := strings.EqualFold(filter.SortDir, "asc")
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.After(out[j].CreatedAt)
+		a, b := out[i], out[j]
+		switch filter.SortBy {
+		case "clicks":
+			if a.Clicks != b.Clicks {
+				if sortAsc {
+					return a.Clicks < b.Clicks
+				}
+				return a.Clicks > b.Clicks
+			}
+		case "code":
+			ac, bc := strings.ToLower(a.Code), strings.ToLower(b.Code)
+			if ac != bc {
+				if sortAsc {
+					return ac < bc
+				}
+				return ac > bc
+			}
+		case "expires_at":
+			if (a.ExpiresAt == nil) != (b.ExpiresAt == nil) {
+				return a.ExpiresAt != nil // NULLS LAST
+			}
+			if a.ExpiresAt != nil && b.ExpiresAt != nil && !a.ExpiresAt.Equal(*b.ExpiresAt) {
+				if sortAsc {
+					return a.ExpiresAt.Before(*b.ExpiresAt)
+				}
+				return a.ExpiresAt.After(*b.ExpiresAt)
+			}
+		case "last_accessed_at":
+			if (a.LastAccessedAt == nil) != (b.LastAccessedAt == nil) {
+				return a.LastAccessedAt != nil // NULLS LAST
+			}
+			if a.LastAccessedAt != nil && b.LastAccessedAt != nil && !a.LastAccessedAt.Equal(*b.LastAccessedAt) {
+				if sortAsc {
+					return a.LastAccessedAt.Before(*b.LastAccessedAt)
+				}
+				return a.LastAccessedAt.After(*b.LastAccessedAt)
+			}
+		case "updated_at":
+			if !a.UpdatedAt.Equal(b.UpdatedAt) {
+				if sortAsc {
+					return a.UpdatedAt.Before(b.UpdatedAt)
+				}
+				return a.UpdatedAt.After(b.UpdatedAt)
+			}
+		default: // created_at
+			if !a.CreatedAt.Equal(b.CreatedAt) {
+				if sortAsc {
+					return a.CreatedAt.Before(b.CreatedAt)
+				}
+				return a.CreatedAt.After(b.CreatedAt)
+			}
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.After(b.CreatedAt)
+		}
+		return a.ID > b.ID
 	})
-	return out, summary, nil
+
+	summary.Filtered = len(out)
+
+	page := filter.Page
+	if page <= 0 {
+		page = DefaultPage
+	}
+	pageSize := filter.PageSize
+	if pageSize <= 0 {
+		pageSize = DefaultPageSize
+	}
+	start := (page - 1) * pageSize
+	if start >= len(out) {
+		return []ShortURL{}, summary, nil
+	}
+	end := start + pageSize
+	if end > len(out) {
+		end = len(out)
+	}
+	return out[start:end], summary, nil
+}
+
+func (m *memoryRepo) Update(_ context.Context, id string, params LinkUpdateParams) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.items[id]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	newKey := strings.ToLower(params.Code)
+	oldKey := strings.ToLower(item.Code)
+	if newKey != oldKey {
+		if _, taken := m.byCode[newKey]; taken {
+			return ShortURL{}, ErrCodeTaken
+		}
+		delete(m.byCode, oldKey)
+		m.byCode[newKey] = id
+	}
+	item.OriginalURL = params.OriginalURL
+	item.NormalizedURL = params.NormalizedURL
+	item.Code = params.Code
+	item.Mode = params.Mode
+	if params.UpdateExpiresAt {
+		item.ExpiresAt = params.ExpiresAt
+	}
+	if params.UpdatePassword {
+		item.PasswordHash = params.PasswordHash
+		item.HasPassword = params.PasswordHash != nil && *params.PasswordHash != ""
+	}
+	if params.UpdateRedirect {
+		item.RedirectCode = params.RedirectCode
+	}
+	item.UpdatedAt = time.Now().UTC()
+	item.IsExpired = IsExpired(item.ExpiresAt, item.UpdatedAt)
+	m.items[id] = item
+	return item, nil
+}
+
+func (m *memoryRepo) SetActive(_ context.Context, id string, isActive bool) (ShortURL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item, ok := m.items[id]
+	if !ok {
+		return ShortURL{}, ErrNotFound
+	}
+	item.IsActive = isActive
+	item.UpdatedAt = time.Now().UTC()
+	item.IsExpired = IsExpired(item.ExpiresAt, item.UpdatedAt)
+	m.items[id] = item
+	return item, nil
 }
 
 func (m *memoryRepo) DeleteByID(_ context.Context, id string) error {
@@ -163,7 +355,7 @@ func (m *memoryRepo) ResolveAndIncrementClicks(_ context.Context, code string) (
 		return ShortURL{}, ErrNotFound
 	}
 	item := m.items[id]
-	if IsExpired(item.ExpiresAt, time.Now().UTC()) || (item.PasswordHash != nil && *item.PasswordHash != "") {
+	if !item.IsActive || IsExpired(item.ExpiresAt, time.Now().UTC()) || (item.PasswordHash != nil && *item.PasswordHash != "") {
 		return ShortURL{}, ErrNotFound
 	}
 	now := time.Now().UTC()
@@ -182,7 +374,7 @@ func (m *memoryRepo) IncrementClicksIfNotExpired(_ context.Context, code string)
 		return ShortURL{}, ErrNotFound
 	}
 	item := m.items[id]
-	if IsExpired(item.ExpiresAt, time.Now().UTC()) {
+	if !item.IsActive || IsExpired(item.ExpiresAt, time.Now().UTC()) {
 		return ShortURL{}, ErrNotFound
 	}
 	now := time.Now().UTC()
@@ -1429,7 +1621,7 @@ func TestLinkPasswordEndpoints(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.Handle("POST /api/urls", optionalAuth(http.HandlerFunc(handler.Create)))
 	mux.Handle("GET /api/urls/resolve/{code}", optionalAuth(http.HandlerFunc(handler.Resolve)))
-	mux.Handle("POST /api/urls/unlock/{code}", optionalAuth(http.HandlerFunc(handler.Unlock)))
+	mux.Handle("POST /api/urls/{code}/unlock", optionalAuth(http.HandlerFunc(handler.Unlock)))
 	mux.Handle("PUT /api/urls/{id}/password", requireAuth(http.HandlerFunc(handler.UpdatePassword)))
 	mux.HandleFunc("GET /s/{code}", handler.Redirect)
 
@@ -1503,24 +1695,24 @@ func TestLinkPasswordEndpoints(t *testing.T) {
 	}
 
 	// Unlock validation & failure cases
-	if r := doReq(http.MethodPost, "/api/urls/unlock/ab", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusBadRequest {
+	if r := doReq(http.MethodPost, "/api/urls/ab/unlock", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 invalid code on unlock, got %d", r.Code)
 	}
-	if r := doReq(http.MethodPost, "/api/urls/unlock/missing-link", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusNotFound {
+	if r := doReq(http.MethodPost, "/api/urls/missing-link/unlock", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 missing code on unlock, got %d", r.Code)
 	}
-	if r := doReq(http.MethodPost, "/api/urls/unlock/expired-secret", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusGone {
+	if r := doReq(http.MethodPost, "/api/urls/expired-secret/unlock", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusGone {
 		t.Fatalf("expected 410 expired protected link on unlock, got %d", r.Code)
 	}
-	if r := doReq(http.MethodPost, "/api/urls/unlock/secret-link", "", UnlockRequest{Password: ""}); r.Code != http.StatusUnauthorized {
+	if r := doReq(http.MethodPost, "/api/urls/secret-link/unlock", "", UnlockRequest{Password: ""}); r.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 empty password on unlock, got %d", r.Code)
 	}
-	if r := doReq(http.MethodPost, "/api/urls/unlock/secret-link", "", UnlockRequest{Password: "salah"}); r.Code != http.StatusUnauthorized {
+	if r := doReq(http.MethodPost, "/api/urls/secret-link/unlock", "", UnlockRequest{Password: "salah"}); r.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 wrong password on unlock, got %d", r.Code)
 	}
 
 	// Unsafe destination does NOT increment clicks on unlock -> 422
-	if r := doReq(http.MethodPost, "/api/urls/unlock/unsafe-secret", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusUnprocessableEntity {
+	if r := doReq(http.MethodPost, "/api/urls/unsafe-secret/unlock", "", UnlockRequest{Password: "kopi123"}); r.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 unsafe destination on unlock, got %d", r.Code)
 	}
 	unsafeItem, _ := repo.FindByID(context.Background(), "url-unsafe-secret")
@@ -1529,7 +1721,7 @@ func TestLinkPasswordEndpoints(t *testing.T) {
 	}
 
 	// Correct password unlocks and increments clicks -> 200
-	rec = doReq(http.MethodPost, "/api/urls/unlock/secret-link", "", UnlockRequest{Password: "kopi123"})
+	rec = doReq(http.MethodPost, "/api/urls/secret-link/unlock", "", UnlockRequest{Password: "kopi123"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 unlock with correct password, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -1782,5 +1974,684 @@ func TestRedirectStatusCodesHeadAndTracking(t *testing.T) {
 	}
 	if r := doReq(http.MethodGet, "/s/perm-link", "", nil); r.Code != http.StatusTemporaryRedirect {
 		t.Fatalf("expected 307 after updating redirectCode, got %d", r.Code)
+	}
+}
+
+func TestListLinksFilteringSortingPagination(t *testing.T) {
+	now := time.Now().UTC()
+	u1 := "user-1"
+	u2 := "user-2"
+	past := now.Add(-2 * time.Hour)
+	futureSoon := now.Add(2 * time.Hour)
+	futureLater := now.Add(24 * time.Hour)
+	accessedOld := now.Add(-5 * time.Hour)
+	accessedNew := now.Add(-10 * time.Minute)
+	pwHash := "$2a$10$dummyhashfortestingonly1234567890123456789012345"
+	statusActive := LinkStatusActive
+	statusBroken := LinkStatusBroken
+
+	owner1 := &LinkOwner{ID: u1, Username: "alice", Email: "alice@example.com", FullName: "Alice One"}
+	owner2 := &LinkOwner{ID: u2, Username: "bob", Email: "bob@example.com", FullName: "Bob Two"}
+
+	repo := newMemoryRepo(
+		ShortURL{
+			ID:             "l1",
+			UserID:         &u1,
+			Owner:          owner1,
+			Code:           "alpha",
+			OriginalURL:    "https://example.com/a",
+			NormalizedURL:  "https://example.com/a",
+			Mode:           ModeCustom,
+			Clicks:         50,
+			LastLinkStatus: &statusActive,
+			ExpiresAt:      &futureLater,
+			RedirectCode:   301,
+			LastAccessedAt: &accessedNew,
+			CreatedAt:      now.Add(-4 * time.Hour),
+		},
+		ShortURL{
+			ID:             "l2",
+			UserID:         &u1,
+			Owner:          owner1,
+			Code:           "charlie",
+			OriginalURL:    "https://example.com/c",
+			NormalizedURL:  "https://example.com/c",
+			Mode:           ModeAuto,
+			Clicks:         10,
+			LastLinkStatus: &statusBroken,
+			ExpiresAt:      &past,
+			PasswordHash:   &pwHash,
+			RedirectCode:   302,
+			LastAccessedAt: &accessedOld,
+			CreatedAt:      now.Add(-3 * time.Hour),
+		},
+		ShortURL{
+			ID:             "l3",
+			UserID:         &u1,
+			Owner:          owner1,
+			Code:           "bravo",
+			OriginalURL:    "https://example.com/b",
+			NormalizedURL:  "https://example.com/b",
+			Mode:           ModeCustom,
+			Clicks:         100,
+			ExpiresAt:      &futureSoon,
+			RedirectCode:   307,
+			CreatedAt:      now.Add(-2 * time.Hour),
+		},
+		ShortURL{
+			ID:            "l4",
+			UserID:        &u2,
+			Owner:         owner2,
+			Code:          "delta",
+			OriginalURL:   "https://bob.example.com/d",
+			NormalizedURL: "https://bob.example.com/d",
+			Mode:          ModeAuto,
+			Clicks:        5,
+			PasswordHash:  &pwHash,
+			RedirectCode:  302,
+			CreatedAt:     now.Add(-1 * time.Hour),
+		},
+	)
+
+	svc := NewService(repo, false)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewHandler(svc, logger)
+	tm := auth.NewTokenManager("test-secret-that-is-definitely-long-enough-123456", "test-issuer", time.Hour)
+
+	roles := map[string]auth.Role{
+		u1:        auth.RoleUser,
+		u2:        auth.RoleUser,
+		"admin-1": auth.RoleAdmin,
+	}
+	resolveRole := func(_ context.Context, userID string) (auth.Role, error) {
+		if r, ok := roles[userID]; ok {
+			return r, nil
+		}
+		return "", auth.ErrUserNotFound
+	}
+	requireAuth := auth.RequireRole(tm, "auth_token", resolveRole, auth.RoleUser, auth.RoleAdmin)
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /api/urls", requireAuth(http.HandlerFunc(handler.List)))
+
+	u1Token, _ := tm.Generate(auth.User{ID: u1, Email: "alice@example.com", Role: auth.RoleUser})
+	adminToken, _ := tm.Generate(auth.User{ID: "admin-1", Email: "admin@example.com", Role: auth.RoleAdmin})
+
+	getList := func(path string, token string) (*httptest.ResponseRecorder, ListResponse) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "auth_token", Value: token})
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var resp ListResponse
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode %s: %v", path, err)
+			}
+		}
+		return rec, resp
+	}
+
+	// Default listing for user1: returns summary + pagination + default sort
+	rec, resp := getList("/api/urls", u1Token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if resp.Summary.Total != 3 || resp.Summary.Active != 2 || resp.Summary.Expired != 1 || resp.Summary.Protected != 1 || resp.Summary.Auto != 1 || resp.Summary.Custom != 2 || resp.Summary.Clicks != 160 || resp.Summary.Filtered != 3 {
+		t.Fatalf("unexpected user1 summary: %+v", resp.Summary)
+	}
+	if resp.Pagination != (Pagination{Page: 1, PageSize: DefaultPageSize, TotalItems: 3, TotalPages: 1, HasNext: false, HasPrev: false}) {
+		t.Fatalf("unexpected default pagination: %+v", resp.Pagination)
+	}
+	if resp.Sort != (SortInfo{By: "created_at", Dir: "desc"}) {
+		t.Fatalf("unexpected default sort: %+v", resp.Sort)
+	}
+	if len(resp.URLs) != 3 || resp.URLs[0].Code != "bravo" || !resp.URLs[1].IsExpired {
+		t.Fatalf("unexpected default order or isExpired: %+v", resp.URLs)
+	}
+
+	// Non-admin passing scope=all still only sees own links
+	_, resp = getList("/api/urls?scope=all", u1Token)
+	if resp.Summary.Total != 3 || len(resp.URLs) != 3 {
+		t.Fatalf("non-admin scope=all must stay scoped to own links, got %d", len(resp.URLs))
+	}
+
+	// Status filters
+	_, resp = getList("/api/urls?status=expired", u1Token)
+	if len(resp.URLs) != 1 || resp.URLs[0].Code != "charlie" || resp.Summary.Filtered != 1 || resp.Summary.Total != 3 {
+		t.Fatalf("expected only expired charlie with unchanged total summary, got urls=%+v summary=%+v", resp.URLs, resp.Summary)
+	}
+	_, resp = getList("/api/urls?status=active", u1Token)
+	if len(resp.URLs) != 2 {
+		t.Fatalf("expected 2 active links, got %d", len(resp.URLs))
+	}
+	_, resp = getList("/api/urls?status=protected", u1Token)
+	if len(resp.URLs) != 1 || resp.URLs[0].Code != "charlie" {
+		t.Fatalf("expected 1 protected link (charlie), got %+v", resp.URLs)
+	}
+	_, resp = getList("/api/urls?status=public", u1Token)
+	if len(resp.URLs) != 2 {
+		t.Fatalf("expected 2 public links, got %d", len(resp.URLs))
+	}
+
+	// Link health status filters
+	_, resp = getList("/api/urls?linkStatus=broken", u1Token)
+	if len(resp.URLs) != 1 || resp.URLs[0].Code != "charlie" {
+		t.Fatalf("expected broken charlie, got %+v", resp.URLs)
+	}
+	_, resp = getList("/api/urls?linkStatus=unchecked", u1Token)
+	if len(resp.URLs) != 1 || resp.URLs[0].Code != "bravo" {
+		t.Fatalf("expected unchecked bravo, got %+v", resp.URLs)
+	}
+
+	// Redirect code filter
+	_, resp = getList("/api/urls?redirectCode=307", u1Token)
+	if len(resp.URLs) != 1 || resp.URLs[0].Code != "bravo" {
+		t.Fatalf("expected redirectCode=307 bravo, got %+v", resp.URLs)
+	}
+
+	// Admin scope=all search matches owner username/email and returns owner metadata
+	_, resp = getList("/api/urls?scope=all&search=bob", adminToken)
+	if len(resp.URLs) != 1 || resp.URLs[0].Code != "delta" || resp.URLs[0].Owner == nil || resp.URLs[0].Owner.Username != "bob" {
+		t.Fatalf("expected admin search by owner to return delta with owner info, got %+v", resp.URLs)
+	}
+	if resp.Summary.Total != 4 || resp.Summary.Filtered != 1 {
+		t.Fatalf("expected admin summary total=4 filtered=1, got %+v", resp.Summary)
+	}
+
+	// Sorting
+	_, resp = getList("/api/urls?sortBy=clicks&sortDir=desc", u1Token)
+	if resp.URLs[0].Code != "bravo" || resp.URLs[1].Code != "alpha" || resp.URLs[2].Code != "charlie" {
+		t.Fatalf("expected clicks desc order [bravo, alpha, charlie], got %s, %s, %s", resp.URLs[0].Code, resp.URLs[1].Code, resp.URLs[2].Code)
+	}
+	_, resp = getList("/api/urls?sortBy=code&sortDir=asc", u1Token)
+	if resp.URLs[0].Code != "alpha" || resp.URLs[1].Code != "bravo" || resp.URLs[2].Code != "charlie" {
+		t.Fatalf("expected code asc order [alpha, bravo, charlie], got %s, %s, %s", resp.URLs[0].Code, resp.URLs[1].Code, resp.URLs[2].Code)
+	}
+	_, resp = getList("/api/urls?scope=all&sortBy=lastAccessedAt&sortDir=desc", adminToken)
+	if resp.URLs[0].Code != "alpha" || resp.URLs[1].Code != "charlie" || resp.URLs[2].LastAccessedAt != nil {
+		t.Fatalf("expected lastAccessedAt desc with nulls last, got %+v", resp.URLs)
+	}
+	if resp.Sort != (SortInfo{By: "last_accessed_at", Dir: "desc"}) {
+		t.Fatalf("expected canonical sortBy last_accessed_at, got %+v", resp.Sort)
+	}
+
+	// Pagination
+	_, resp = getList("/api/urls?scope=all&sortBy=code&sortDir=asc&page=1&pageSize=2", adminToken)
+	if len(resp.URLs) != 2 || resp.URLs[0].Code != "alpha" || resp.URLs[1].Code != "bravo" {
+		t.Fatalf("unexpected page 1 results: %+v", resp.URLs)
+	}
+	if resp.Pagination != (Pagination{Page: 1, PageSize: 2, TotalItems: 4, TotalPages: 2, HasNext: true, HasPrev: false}) {
+		t.Fatalf("unexpected page 1 pagination: %+v", resp.Pagination)
+	}
+	_, resp = getList("/api/urls?scope=all&sortBy=code&sortDir=asc&page=2&pageSize=2", adminToken)
+	if len(resp.URLs) != 2 || resp.URLs[0].Code != "charlie" || resp.URLs[1].Code != "delta" {
+		t.Fatalf("unexpected page 2 results: %+v", resp.URLs)
+	}
+	if resp.Pagination != (Pagination{Page: 2, PageSize: 2, TotalItems: 4, TotalPages: 2, HasNext: false, HasPrev: true}) {
+		t.Fatalf("unexpected page 2 pagination: %+v", resp.Pagination)
+	}
+	rec, resp = getList("/api/urls?scope=all&page=5&pageSize=2", adminToken)
+	if rec.Code != http.StatusOK || resp.URLs == nil || len(resp.URLs) != 0 {
+		t.Fatalf("expected empty non-nil array on out-of-range page, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Validation errors -> 400
+	invalidQueries := []string{
+		"/api/urls?status=unknown",
+		"/api/urls?linkStatus=invalid",
+		"/api/urls?redirectCode=308",
+		"/api/urls?redirectCode=abc",
+		"/api/urls?sortBy=password_hash",
+		"/api/urls?sortDir=sideways",
+		"/api/urls?page=0",
+		"/api/urls?page=-1",
+		"/api/urls?page=abc",
+		"/api/urls?pageSize=0",
+		"/api/urls?pageSize=101",
+		"/api/urls?pageSize=abc",
+	}
+	for _, q := range invalidQueries {
+		r, _ := getList(q, u1Token)
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d: %s", q, r.Code, r.Body.String())
+		}
+	}
+}
+
+func TestGetLinkDetail(t *testing.T) {
+	now := time.Now().UTC()
+	u1 := "user-1"
+	u2 := "user-2"
+	past := now.Add(-1 * time.Hour)
+	pwHash := "$2a$10$dummyhashfortestingonly1234567890123456789012345"
+	owner1 := &LinkOwner{ID: u1, Username: "alice", Email: "alice@example.com", FullName: "Alice One"}
+
+	repo := newMemoryRepo(
+		ShortURL{
+			ID:            "detail-u1",
+			UserID:        &u1,
+			Owner:         owner1,
+			Code:          "alice-link",
+			OriginalURL:   "https://example.com/alice",
+			NormalizedURL: "https://example.com/alice",
+			Mode:          ModeCustom,
+			ExpiresAt:     &past,
+			PasswordHash:  &pwHash,
+			RedirectCode:  301,
+			CreatedAt:     now.Add(-2 * time.Hour),
+		},
+		ShortURL{
+			ID:            "detail-guest",
+			UserID:        nil,
+			Code:          "guest-link",
+			OriginalURL:   "https://example.com/guest",
+			NormalizedURL: "https://example.com/guest",
+			Mode:          ModeAuto,
+			RedirectCode:  302,
+			CreatedAt:     now.Add(-1 * time.Hour),
+		},
+	)
+
+	svc := NewService(repo, false)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewHandler(svc, logger)
+	tm := auth.NewTokenManager("test-secret-that-is-definitely-long-enough-123456", "test-issuer", time.Hour)
+
+	roles := map[string]auth.Role{
+		u1:        auth.RoleUser,
+		u2:        auth.RoleUser,
+		"admin-1": auth.RoleAdmin,
+	}
+	resolveRole := func(_ context.Context, userID string) (auth.Role, error) {
+		if r, ok := roles[userID]; ok {
+			return r, nil
+		}
+		return "", auth.ErrUserNotFound
+	}
+	requireAuth := auth.RequireRole(tm, "auth_token", resolveRole, auth.RoleUser, auth.RoleAdmin)
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /api/urls/{id}", requireAuth(http.HandlerFunc(handler.GetByID)))
+
+	u1Token, _ := tm.Generate(auth.User{ID: u1, Email: "alice@example.com", Role: auth.RoleUser})
+	u2Token, _ := tm.Generate(auth.User{ID: u2, Email: "bob@example.com", Role: auth.RoleUser})
+	adminToken, _ := tm.Generate(auth.User{ID: "admin-1", Email: "admin@example.com", Role: auth.RoleAdmin})
+
+	doGet := func(id, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/urls/"+id, nil)
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "auth_token", Value: token})
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Guest without cookie -> 401
+	if r := doGet("detail-u1", ""); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated detail request, got %d", r.Code)
+	}
+
+	// 2. Non-owner accessing user link & guest link -> 403
+	if r := doGet("detail-u1", u2Token); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-owner accessing user link, got %d", r.Code)
+	}
+	if r := doGet("detail-guest", u1Token); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for regular user accessing guest link, got %d", r.Code)
+	}
+
+	// 3. Missing link -> 404
+	if r := doGet("does-not-exist", u1Token); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing link, got %d", r.Code)
+	}
+
+	// 4. Owner can view own link (even expired & password-protected) -> 200, no passwordHash leak
+	rec := doGet("detail-u1", u1Token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for owner detail, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control no-store, got %q", rec.Header().Get("Cache-Control"))
+	}
+	if strings.Contains(rec.Body.String(), "passwordHash") || strings.Contains(rec.Body.String(), pwHash) {
+		t.Fatalf("password hash leaked in detail response: %s", rec.Body.String())
+	}
+	var resp DetailResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode detail response: %v", err)
+	}
+	if resp.URL.ID != "detail-u1" || !resp.URL.IsExpired || !resp.URL.HasPassword || resp.URL.Owner == nil || resp.URL.Owner.Username != "alice" {
+		t.Fatalf("unexpected detail response: %+v", resp)
+	}
+
+	// 5. Admin can view user link and guest link -> 200
+	if r := doGet("detail-u1", adminToken); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin viewing user link, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := doGet("detail-guest", adminToken); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin viewing guest link, got %d: %s", r.Code, r.Body.String())
+	}
+}
+
+func TestUpdateLink(t *testing.T) {
+	now := time.Now().UTC()
+	u1 := "user-1"
+	u2 := "user-2"
+	future := now.Add(48 * time.Hour)
+	pwHash, err := auth.HashPassword("rahasia1", LinkPasswordCost)
+	if err != nil {
+		t.Fatalf("hash seed password: %v", err)
+	}
+
+	repo := newMemoryRepo(
+		ShortURL{
+			ID:            "upd-1",
+			UserID:        &u1,
+			Code:          "old-slug",
+			OriginalURL:   "https://example.com/old",
+			NormalizedURL: "https://example.com/old",
+			Mode:          ModeAuto,
+			ExpiresAt:     &future,
+			PasswordHash:  &pwHash,
+			RedirectCode:  302,
+			CreatedAt:     now.Add(-2 * time.Hour),
+		},
+		ShortURL{
+			ID:            "upd-2",
+			UserID:        &u2,
+			Code:          "taken-slug",
+			OriginalURL:   "https://example.com/two",
+			NormalizedURL: "https://example.com/two",
+			Mode:          ModeCustom,
+			RedirectCode:  302,
+			CreatedAt:     now.Add(-1 * time.Hour),
+		},
+	)
+
+	svc := NewService(repo, false)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewHandler(svc, logger)
+	tm := auth.NewTokenManager("test-secret-that-is-definitely-long-enough-123456", "test-issuer", time.Hour)
+
+	roles := map[string]auth.Role{
+		u1:        auth.RoleUser,
+		u2:        auth.RoleUser,
+		"admin-1": auth.RoleAdmin,
+	}
+	resolveRole := func(_ context.Context, userID string) (auth.Role, error) {
+		if r, ok := roles[userID]; ok {
+			return r, nil
+		}
+		return "", auth.ErrUserNotFound
+	}
+	requireAuth := auth.RequireRole(tm, "auth_token", resolveRole, auth.RoleUser, auth.RoleAdmin)
+
+	mux := http.NewServeMux()
+	mux.Handle("PUT /api/urls/{id}", requireAuth(http.HandlerFunc(handler.Update)))
+	mux.HandleFunc("GET /s/{code}", handler.Redirect)
+
+	u1Token, _ := tm.Generate(auth.User{ID: u1, Email: "u1@example.com", Role: auth.RoleUser})
+	u2Token, _ := tm.Generate(auth.User{ID: u2, Email: "u2@example.com", Role: auth.RoleUser})
+	adminToken, _ := tm.Generate(auth.User{ID: "admin-1", Email: "admin@example.com", Role: auth.RoleAdmin})
+
+	doPut := func(id, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/urls/"+id, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "auth_token", Value: token})
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Auth & ownership
+	if r := doPut("upd-1", "", `{"originalUrl":"https://example.com/new"}`); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 guest update, got %d", r.Code)
+	}
+	if r := doPut("upd-1", u2Token, `{"originalUrl":"https://example.com/new"}`); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 non-owner update, got %d", r.Code)
+	}
+	if r := doPut("missing", u1Token, `{"originalUrl":"https://example.com/new"}`); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing update, got %d", r.Code)
+	}
+	if r := doPut("upd-1", u1Token, `{}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 empty update body, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// Alias collisions & validation
+	if r := doPut("upd-1", u1Token, `{"customAlias":"admin"}`); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 reserved alias, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := doPut("upd-1", u1Token, `{"customAlias":"taken-slug"}`); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 taken alias, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := doPut("upd-1", u1Token, `{"customAlias":"ab"}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 short alias, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// Partial update originalUrl only preserves alias, expiration, password, redirectCode, mode
+	rec := doPut("upd-1", u1Token, `{"originalUrl":"https://example.com/updated-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 partial update, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updResp UpdateLinkResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &updResp); err != nil {
+		t.Fatalf("decode update response: %v", err)
+	}
+	if updResp.URL.OriginalURL != "https://example.com/updated-1" || updResp.URL.Code != "old-slug" || !updResp.URL.HasPassword || updResp.URL.ExpiresAt == nil || updResp.URL.RedirectCode != 302 {
+		t.Fatalf("partial update did not preserve untouched fields: %+v", updResp.URL)
+	}
+
+	// Clear password & expiration via explicit null, rename alias, change redirectCode to 301
+	rec = doPut("upd-1", u1Token, `{"customAlias":"new-slug","expiresAt":null,"password":null,"redirectCode":301}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 full update, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var fullResp UpdateLinkResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &fullResp); err != nil {
+		t.Fatalf("decode full update response: %v", err)
+	}
+	if fullResp.URL.Code != "new-slug" || fullResp.URL.Mode != ModeCustom || fullResp.URL.ExpiresAt != nil || fullResp.URL.HasPassword || fullResp.URL.RedirectCode != 301 {
+		t.Fatalf("unexpected full update result: %+v", fullResp.URL)
+	}
+
+	// Admin can update another user's link (keep same alias allowed)
+	newExp := now.Add(72 * time.Hour).Format(time.RFC3339)
+	rec = doPut("upd-1", adminToken, fmt.Sprintf(`{"customAlias":"new-slug","originalUrl":"https://example.com/admin-edit","expiresAt":%q,"redirectCode":307}`, newExp))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin update, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Old code no longer resolves; new code redirects with 307 to updated URL
+	oldReq := httptest.NewRequest(http.MethodGet, "/s/old-slug", nil)
+	oldRec := httptest.NewRecorder()
+	mux.ServeHTTP(oldRec, oldReq)
+	if oldRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on old slug after rename, got %d", oldRec.Code)
+	}
+	newReq := httptest.NewRequest(http.MethodGet, "/s/new-slug", nil)
+	newRec := httptest.NewRecorder()
+	mux.ServeHTTP(newRec, newReq)
+	if newRec.Code != http.StatusTemporaryRedirect || newRec.Header().Get("Location") != "https://example.com/admin-edit" {
+		t.Fatalf("expected 307 -> https://example.com/admin-edit, got %d -> %q", newRec.Code, newRec.Header().Get("Location"))
+	}
+}
+
+func TestActivateDeactivateLink(t *testing.T) {
+	now := time.Now().UTC()
+	u1 := "user-1"
+	u2 := "user-2"
+	pwHash, err := auth.HashPassword("rahasia1", LinkPasswordCost)
+	if err != nil {
+		t.Fatalf("hash seed password: %v", err)
+	}
+
+	repo := newMemoryRepo(
+		ShortURL{
+			ID:            "act-public",
+			UserID:        &u1,
+			Code:          "pub-active",
+			OriginalURL:   "https://example.com/pub",
+			NormalizedURL: "https://example.com/pub",
+			Mode:          ModeCustom,
+			RedirectCode:  302,
+			CreatedAt:     now.Add(-2 * time.Hour),
+		},
+		ShortURL{
+			ID:            "act-secret",
+			UserID:        &u1,
+			Code:          "sec-active",
+			OriginalURL:   "https://example.com/sec",
+			NormalizedURL: "https://example.com/sec",
+			Mode:          ModeCustom,
+			PasswordHash:  &pwHash,
+			RedirectCode:  302,
+			CreatedAt:     now.Add(-1 * time.Hour),
+		},
+	)
+
+	svc := NewService(repo, false)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewHandler(svc, logger)
+	tm := auth.NewTokenManager("test-secret-that-is-definitely-long-enough-123456", "test-issuer", time.Hour)
+
+	roles := map[string]auth.Role{
+		u1:        auth.RoleUser,
+		u2:        auth.RoleUser,
+		"admin-1": auth.RoleAdmin,
+	}
+	resolveRole := func(_ context.Context, userID string) (auth.Role, error) {
+		if r, ok := roles[userID]; ok {
+			return r, nil
+		}
+		return "", auth.ErrUserNotFound
+	}
+	requireAuth := auth.RequireRole(tm, "auth_token", resolveRole, auth.RoleUser, auth.RoleAdmin)
+	optionalAuth := auth.OptionalAuth(tm, "auth_token", resolveRole)
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /api/urls", requireAuth(http.HandlerFunc(handler.List)))
+	mux.Handle("GET /api/urls/{id}", requireAuth(http.HandlerFunc(handler.GetByID)))
+	mux.Handle("GET /api/urls/resolve/{code}", optionalAuth(http.HandlerFunc(handler.Resolve)))
+	mux.Handle("POST /api/urls/{id}/activate", requireAuth(http.HandlerFunc(handler.Activate)))
+	mux.Handle("POST /api/urls/{id}/deactivate", requireAuth(http.HandlerFunc(handler.Deactivate)))
+	mux.Handle("POST /api/urls/{code}/unlock", optionalAuth(http.HandlerFunc(handler.Unlock)))
+	mux.HandleFunc("GET /s/{code}", handler.Redirect)
+
+	u1Token, _ := tm.Generate(auth.User{ID: u1, Email: "u1@example.com", Role: auth.RoleUser})
+	u2Token, _ := tm.Generate(auth.User{ID: u2, Email: "u2@example.com", Role: auth.RoleUser})
+	adminToken, _ := tm.Generate(auth.User{ID: "admin-1", Email: "admin@example.com", Role: auth.RoleAdmin})
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var reader io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "auth_token", Value: token})
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Auth & ownership
+	if r := doReq(http.MethodPost, "/api/urls/act-public/deactivate", "", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 guest deactivate, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/act-public/deactivate", u2Token, nil); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 non-owner deactivate, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/missing/deactivate", u1Token, nil); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing deactivate, got %d", r.Code)
+	}
+
+	// Deactivate public & secret links (and verify idempotency)
+	rec := doReq(http.MethodPost, "/api/urls/act-public/deactivate", u1Token, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deactivate public, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var activeResp SetActiveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &activeResp); err != nil {
+		t.Fatalf("decode deactivate response: %v", err)
+	}
+	if activeResp.URL.IsActive {
+		t.Fatalf("expected isActive=false after deactivate")
+	}
+	if r := doReq(http.MethodPost, "/api/urls/act-public/deactivate", u1Token, nil); r.Code != http.StatusOK {
+		t.Fatalf("expected idempotent 200 deactivate, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/act-secret/deactivate", adminToken, nil); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin deactivate secret, got %d", r.Code)
+	}
+
+	// Redirect (GET & HEAD) and Unlock return 423 Locked and do not increment clicks
+	if r := doReq(http.MethodGet, "/s/pub-active", "", nil); r.Code != http.StatusLocked {
+		t.Fatalf("expected 423 on GET inactive redirect, got %d", r.Code)
+	}
+	if r := doReq(http.MethodHead, "/s/pub-active", "", nil); r.Code != http.StatusLocked {
+		t.Fatalf("expected 423 on HEAD inactive redirect, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/sec-active/unlock", "", UnlockRequest{Password: "rahasia1"}); r.Code != http.StatusLocked {
+		t.Fatalf("expected 423 on unlock inactive link, got %d", r.Code)
+	}
+	pubItem, _ := repo.FindByID(context.Background(), "act-public")
+	if pubItem.Clicks != 0 {
+		t.Fatalf("expected inactive redirect not to increment clicks, got %d", pubItem.Clicks)
+	}
+
+	// Read-only resolve & detail still return 200 with isActive=false
+	resolveRec := doReq(http.MethodGet, "/api/urls/resolve/pub-active", "", nil)
+	if resolveRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 resolve inactive link, got %d", resolveRec.Code)
+	}
+	var resolveResp ResolveResponse
+	_ = json.Unmarshal(resolveRec.Body.Bytes(), &resolveResp)
+	if resolveResp.IsActive {
+		t.Fatalf("expected resolve isActive=false, got %+v", resolveResp)
+	}
+
+	detailRec := doReq(http.MethodGet, "/api/urls/act-public", u1Token, nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 detail inactive link, got %d", detailRec.Code)
+	}
+	var detailResp DetailResponse
+	_ = json.Unmarshal(detailRec.Body.Bytes(), &detailResp)
+	if detailResp.URL.IsActive {
+		t.Fatalf("expected detail isActive=false, got %+v", detailResp)
+	}
+
+	// List filtering & summary
+	listRec := doReq(http.MethodGet, "/api/urls?status=inactive", u1Token, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 list inactive, got %d", listRec.Code)
+	}
+	var listResp ListResponse
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.URLs) != 2 || listResp.Summary.Inactive != 2 || listResp.Summary.Active != 0 {
+		t.Fatalf("unexpected inactive list/summary: urls=%d summary=%+v", len(listResp.URLs), listResp.Summary)
+	}
+
+	// Reactivate both and verify redirect & unlock work again
+	if r := doReq(http.MethodPost, "/api/urls/act-public/activate", adminToken, nil); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin activate public, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/act-secret/activate", u1Token, nil); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 owner activate secret, got %d", r.Code)
+	}
+	if r := doReq(http.MethodGet, "/s/pub-active", "", nil); r.Code != http.StatusFound {
+		t.Fatalf("expected 302 after reactivating public link, got %d", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/urls/sec-active/unlock", "", UnlockRequest{Password: "rahasia1"}); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 unlock after reactivating secret link, got %d", r.Code)
 	}
 }

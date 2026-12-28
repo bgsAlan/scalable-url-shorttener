@@ -113,20 +113,136 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	actorRole := auth.UserRoleFromContext(r.Context())
 
 	query := r.URL.Query()
-	resp, err := h.service.List(
-		r.Context(),
-		actorID,
-		actorRole,
-		query.Get("search"),
-		query.Get("mode"),
-		query.Get("scope"),
+	var (
+		redirectCode int
+		page         int
+		pageSize     int
 	)
+
+	if raw := strings.TrimSpace(query.Get("redirectCode")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			httpx.WriteValidationError(w, "Parameter redirectCode harus berupa angka (301, 302, atau 307).", map[string]string{
+				"redirectCode": "Parameter redirectCode harus berupa angka.",
+			})
+			return
+		}
+		redirectCode = parsed
+	}
+
+	if raw := strings.TrimSpace(query.Get("page")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			httpx.WriteValidationError(w, "Parameter page harus berupa angka minimal 1.", map[string]string{
+				"page": "Parameter page harus berupa angka minimal 1.",
+			})
+			return
+		}
+		page = parsed
+	}
+
+	if raw := strings.TrimSpace(query.Get("pageSize")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			httpx.WriteValidationError(w, "Parameter pageSize harus berupa angka minimal 1.", map[string]string{
+				"pageSize": "Parameter pageSize harus berupa angka minimal 1.",
+			})
+			return
+		}
+		pageSize = parsed
+	}
+
+	resp, err := h.service.List(r.Context(), actorID, actorRole, ListQuery{
+		Search:       query.Get("search"),
+		Mode:         query.Get("mode"),
+		Scope:        query.Get("scope"),
+		Status:       query.Get("status"),
+		LinkStatus:   query.Get("linkStatus"),
+		RedirectCode: redirectCode,
+		SortBy:       query.Get("sortBy"),
+		SortDir:      query.Get("sortDir"),
+		Page:         page,
+		PageSize:     pageSize,
+	})
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) GetByID(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+	targetID := r.PathValue("id")
+	response, err := h.service.GetByID(r.Context(), actorID, actorRole, targetID)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+	targetID := r.PathValue("id")
+
+	var req UpdateLinkRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated, err := h.service.Update(r.Context(), actorID, actorRole, targetID, req, r.Host)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, UpdateLinkResponse{
+		Message: "Short URL berhasil diperbarui.",
+		URL:     updated,
+	})
+}
+
+func (h *Handler) Activate(w http.ResponseWriter, r *http.Request) {
+	h.setActive(w, r, true, "Short URL berhasil diaktifkan.")
+}
+
+func (h *Handler) Deactivate(w http.ResponseWriter, r *http.Request) {
+	h.setActive(w, r, false, "Short URL berhasil dinonaktifkan.")
+}
+
+func (h *Handler) setActive(w http.ResponseWriter, r *http.Request, active bool, message string) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "Autentikasi diperlukan.")
+		return
+	}
+	actorRole := auth.UserRoleFromContext(r.Context())
+	targetID := r.PathValue("id")
+
+	updated, err := h.service.SetActive(r.Context(), actorID, actorRole, targetID, active)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, SetActiveResponse{
+		Message: message,
+		URL:     updated,
+	})
 }
 
 func (h *Handler) UpdateExpiration(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +433,10 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
 			return
 		}
+		if errors.Is(err, ErrLinkInactive) {
+			httpx.WriteError(w, http.StatusLocked, ErrLinkInactive.Error())
+			return
+		}
 		if errors.Is(err, ErrExpired) {
 			httpx.WriteError(w, http.StatusGone, ErrExpired.Error())
 			return
@@ -381,6 +501,8 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusUnprocessableEntity, ErrUnsafeTarget.Error())
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
+	case errors.Is(err, ErrLinkInactive):
+		httpx.WriteError(w, http.StatusLocked, ErrLinkInactive.Error())
 	case errors.Is(err, ErrExpired):
 		httpx.WriteError(w, http.StatusGone, ErrExpired.Error())
 	case errors.Is(err, ErrPasswordRequired):

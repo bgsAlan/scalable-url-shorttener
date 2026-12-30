@@ -143,6 +143,9 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthResponse, er
 	if !CheckPassword(user.PasswordHash, req.Password) {
 		return AuthResponse{}, ErrInvalidCredentials
 	}
+	if user.IsSuspended {
+		return AuthResponse{}, ErrUserSuspended
+	}
 
 	token, err := s.tokens.Generate(user)
 	if err != nil {

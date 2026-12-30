@@ -31,13 +31,19 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 }
 
 func (r *PostgresRepository) GetRoleByID(ctx context.Context, id string) (auth.Role, error) {
-	const query = `SELECT role FROM users WHERE id = $1`
-	var role auth.Role
-	if err := r.pool.QueryRow(ctx, query, id).Scan(&role); err != nil {
+	const query = `SELECT role, is_suspended FROM users WHERE id = $1`
+	var (
+		role      auth.Role
+		suspended bool
+	)
+	if err := r.pool.QueryRow(ctx, query, id).Scan(&role, &suspended); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", auth.ErrUserNotFound
 		}
 		return "", fmt.Errorf("get user role: %w", err)
+	}
+	if suspended {
+		return role, auth.ErrUserSuspended
 	}
 	return role, nil
 }

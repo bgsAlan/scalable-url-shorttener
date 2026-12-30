@@ -74,7 +74,7 @@ func OptionalAuth(tokens *TokenManager, cookieName string, resolveRole RoleResol
 			if resolveRole != nil {
 				resolved, err := resolveRole(r.Context(), claims.Subject)
 				if err != nil {
-					if errors.Is(err, ErrUserNotFound) {
+					if errors.Is(err, ErrUserNotFound) || errors.Is(err, ErrUserSuspended) {
 						ctx := context.WithValue(r.Context(), userRoleContextKey, RoleGuest)
 						next.ServeHTTP(w, r.WithContext(ctx))
 						return
@@ -121,6 +121,10 @@ func RequireRole(tokens *TokenManager, cookieName string, resolveRole RoleResolv
 				if err != nil {
 					if errors.Is(err, ErrUserNotFound) {
 						httpx.WriteError(w, http.StatusUnauthorized, "Akun tidak ditemukan.")
+						return
+					}
+					if errors.Is(err, ErrUserSuspended) {
+						httpx.WriteError(w, http.StatusForbidden, ErrUserSuspended.Error())
 						return
 					}
 					httpx.WriteError(w, http.StatusInternalServerError, "Terjadi kesalahan pada server.")

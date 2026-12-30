@@ -120,6 +120,8 @@ func (h *Handler) writeAuthError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusConflict, "Username sudah digunakan.")
 	case errors.Is(err, ErrInvalidCredentials):
 		httpx.WriteError(w, http.StatusUnauthorized, ErrInvalidCredentials.Error())
+	case errors.Is(err, ErrUserSuspended):
+		httpx.WriteError(w, http.StatusForbidden, ErrUserSuspended.Error())
 	default:
 		h.logger.Error("auth handler error", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "Terjadi kesalahan pada server.")

@@ -12,6 +12,7 @@ import (
 
 var (
 	ErrUserNotFound  = errors.New("pengguna tidak ditemukan")
+	ErrUserSuspended = errors.New("akun Anda sedang ditangguhkan oleh administrator")
 	ErrEmailTaken    = errors.New("email sudah terdaftar")
 	ErrUsernameTaken = errors.New("username sudah digunakan")
 )
@@ -82,7 +83,7 @@ func (r *PostgresRepository) CreateUser(ctx context.Context, user User) (User, e
 
 func (r *PostgresRepository) FindByEmail(ctx context.Context, email string) (User, error) {
 	const query = `
-		SELECT id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
+		SELECT id, first_name, last_name, email, username, role, password_hash, is_suspended, suspended_at, COALESCE(suspended_reason, ''), created_at, updated_at
 		FROM users
 		WHERE email = $1
 	`
@@ -91,7 +92,7 @@ func (r *PostgresRepository) FindByEmail(ctx context.Context, email string) (Use
 
 func (r *PostgresRepository) FindByUsername(ctx context.Context, username string) (User, error) {
 	const query = `
-		SELECT id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
+		SELECT id, first_name, last_name, email, username, role, password_hash, is_suspended, suspended_at, COALESCE(suspended_reason, ''), created_at, updated_at
 		FROM users
 		WHERE username = $1
 	`
@@ -100,7 +101,7 @@ func (r *PostgresRepository) FindByUsername(ctx context.Context, username string
 
 func (r *PostgresRepository) FindByID(ctx context.Context, id string) (User, error) {
 	const query = `
-		SELECT id, first_name, last_name, email, username, role, password_hash, created_at, updated_at
+		SELECT id, first_name, last_name, email, username, role, password_hash, is_suspended, suspended_at, COALESCE(suspended_reason, ''), created_at, updated_at
 		FROM users
 		WHERE id = $1
 	`
@@ -117,6 +118,9 @@ func (r *PostgresRepository) findOne(ctx context.Context, query, arg string) (Us
 		&user.Username,
 		&user.Role,
 		&user.PasswordHash,
+		&user.IsSuspended,
+		&user.SuspendedAt,
+		&user.SuspendedReason,
 		&user.CreatedAt,
 		&user.UpdatedAt,
 	)

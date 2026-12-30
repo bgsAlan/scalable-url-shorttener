@@ -202,6 +202,11 @@ func (h *Handler) UnlockFormSubmit(w http.ResponseWriter, r *http.Request) {
 				Headline: "Tautan Tidak Ditemukan",
 				Message:  ErrNotFound.Error(),
 			})
+		case errors.Is(err, ErrLinkBlocked):
+			renderUnlockPage(w, http.StatusUnavailableForLegalReasons, unlockPageData{
+				Headline: "Tautan Diblokir",
+				Message:  ErrLinkBlocked.Error(),
+			})
 		case errors.Is(err, ErrLinkInactive):
 			renderUnlockPage(w, http.StatusLocked, unlockPageData{
 				Headline: "Tautan Nonaktif",

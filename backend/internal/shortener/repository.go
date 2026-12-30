@@ -52,11 +52,11 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
-const shortURLSelectColumns = `id, user_id, domain_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, is_active, password_hash, redirect_code, last_accessed_at, created_at, updated_at`
+const shortURLSelectColumns = `id, user_id, domain_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, is_active, is_blocked, blocked_at, COALESCE(blocked_reason, ''), password_hash, redirect_code, last_accessed_at, created_at, updated_at`
 
-const shortURLSelectColumnsWithOwner = `s.id, s.user_id, s.domain_id, COALESCE(d.domain, ''), s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at, u.id, u.username, u.email, u.first_name, u.last_name`
+const shortURLSelectColumnsWithOwner = `s.id, s.user_id, s.domain_id, COALESCE(d.domain, ''), s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.is_blocked, s.blocked_at, COALESCE(s.blocked_reason, ''), s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at, u.id, u.username, u.email, u.first_name, u.last_name`
 
-const shortURLSelectColumnsWithDomain = `s.id, s.user_id, s.domain_id, COALESCE(d.domain, ''), s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at`
+const shortURLSelectColumnsWithDomain = `s.id, s.user_id, s.domain_id, COALESCE(d.domain, ''), s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.is_blocked, s.blocked_at, COALESCE(s.blocked_reason, ''), s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -82,6 +82,9 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 		&item.LastResponseTimeMs,
 		&item.ExpiresAt,
 		&item.IsActive,
+		&item.IsBlocked,
+		&item.BlockedAt,
+		&item.BlockedReason,
 		&item.PasswordHash,
 		&item.RedirectCode,
 		&item.LastAccessedAt,
@@ -121,6 +124,9 @@ func scanShortURLWithDomain(scanner rowScanner) (ShortURL, error) {
 		&item.LastResponseTimeMs,
 		&item.ExpiresAt,
 		&item.IsActive,
+		&item.IsBlocked,
+		&item.BlockedAt,
+		&item.BlockedReason,
 		&item.PasswordHash,
 		&item.RedirectCode,
 		&item.LastAccessedAt,
@@ -167,6 +173,9 @@ func scanShortURLWithOwner(scanner rowScanner, now time.Time) (ShortURL, error) 
 		&item.LastResponseTimeMs,
 		&item.ExpiresAt,
 		&item.IsActive,
+		&item.IsBlocked,
+		&item.BlockedAt,
+		&item.BlockedReason,
 		&item.PasswordHash,
 		&item.RedirectCode,
 		&item.LastAccessedAt,
@@ -662,6 +671,7 @@ func (r *PostgresRepository) ResolveAndIncrementClicksInDomain(ctx context.Conte
 			WHERE LOWER(code) = LOWER($1)
 				AND domain_id IS NULL
 				AND is_active = TRUE
+				AND is_blocked = FALSE
 				AND (expires_at IS NULL OR expires_at > NOW())
 				AND password_hash IS NULL
 			RETURNING ` + shortURLSelectColumns
@@ -675,6 +685,7 @@ func (r *PostgresRepository) ResolveAndIncrementClicksInDomain(ctx context.Conte
 			WHERE LOWER(code) = LOWER($1)
 				AND domain_id = $2
 				AND is_active = TRUE
+				AND is_blocked = FALSE
 				AND (expires_at IS NULL OR expires_at > NOW())
 				AND password_hash IS NULL
 			RETURNING ` + shortURLSelectColumns
@@ -709,6 +720,7 @@ func (r *PostgresRepository) IncrementClicksIfNotExpiredInDomain(ctx context.Con
 			WHERE LOWER(code) = LOWER($1)
 				AND domain_id IS NULL
 				AND is_active = TRUE
+				AND is_blocked = FALSE
 				AND (expires_at IS NULL OR expires_at > NOW())
 			RETURNING ` + shortURLSelectColumns
 		item, err = scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
@@ -721,6 +733,7 @@ func (r *PostgresRepository) IncrementClicksIfNotExpiredInDomain(ctx context.Con
 			WHERE LOWER(code) = LOWER($1)
 				AND domain_id = $2
 				AND is_active = TRUE
+				AND is_blocked = FALSE
 				AND (expires_at IS NULL OR expires_at > NOW())
 			RETURNING ` + shortURLSelectColumns
 		item, err = scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code), trimmedDomain))

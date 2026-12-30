@@ -485,6 +485,10 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
 			return
 		}
+		if errors.Is(err, ErrLinkBlocked) {
+			httpx.WriteError(w, http.StatusUnavailableForLegalReasons, ErrLinkBlocked.Error())
+			return
+		}
 		if errors.Is(err, ErrLinkInactive) {
 			httpx.WriteError(w, http.StatusLocked, ErrLinkInactive.Error())
 			return
@@ -566,6 +570,8 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidTag):
 		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrLinkBlocked):
+		httpx.WriteError(w, http.StatusUnavailableForLegalReasons, ErrLinkBlocked.Error())
 	case errors.Is(err, ErrLinkInactive):
 		httpx.WriteError(w, http.StatusLocked, ErrLinkInactive.Error())
 	case errors.Is(err, ErrExpired):

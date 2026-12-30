@@ -57,6 +57,7 @@ var (
 	ErrNotFound            = errors.New("short URL tidak ditemukan")
 	ErrExpired             = errors.New("short URL sudah kedaluwarsa")
 	ErrLinkInactive        = errors.New("short URL sedang dinonaktifkan")
+	ErrLinkBlocked         = errors.New("short URL ini telah diblokir karena melanggar kebijakan keamanan")
 	ErrPasswordRequired    = errors.New("short URL ini dilindungi password")
 	ErrInvalidPassword     = errors.New("password short URL tidak sesuai")
 	ErrInvalidRedirectCode = errors.New("kode redirect tidak valid. Gunakan 301, 302, atau 307")
@@ -95,6 +96,9 @@ type ShortURL struct {
 	ExpiresAt          *time.Time  `json:"expiresAt,omitempty"`
 	IsExpired          bool        `json:"isExpired"`
 	IsActive           bool        `json:"isActive"`
+	IsBlocked          bool        `json:"isBlocked"`
+	BlockedAt          *time.Time  `json:"blockedAt,omitempty"`
+	BlockedReason      string      `json:"blockedReason,omitempty"`
 	PasswordHash       *string     `json:"-"`
 	HasPassword        bool        `json:"hasPassword"`
 	RedirectCode       int         `json:"redirectCode"`

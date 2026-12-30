@@ -1506,6 +1506,9 @@ func (s *Service) UnlockByCodeWithHost(ctx context.Context, code string, passwor
 		return UnlockResponse{}, err
 	}
 
+	if item.IsBlocked {
+		return UnlockResponse{}, ErrLinkBlocked
+	}
 	if !item.IsActive {
 		return UnlockResponse{}, ErrLinkInactive
 	}
@@ -1662,6 +1665,9 @@ func (s *Service) ResolveForHeadWithHost(ctx context.Context, code string, host 
 		return ShortURL{}, err
 	}
 
+	if item.IsBlocked {
+		return ShortURL{}, ErrLinkBlocked
+	}
 	if !item.IsActive {
 		return ShortURL{}, ErrLinkInactive
 	}
@@ -1704,6 +1710,9 @@ func (s *Service) ResolveForRedirectWithHost(ctx context.Context, code string, h
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			if existing, findErr := s.repo.FindByCodeInDomain(ctx, normalized, domainID); findErr == nil {
+				if existing.IsBlocked {
+					return ShortURL{}, ErrLinkBlocked
+				}
 				if !existing.IsActive {
 					return ShortURL{}, ErrLinkInactive
 				}

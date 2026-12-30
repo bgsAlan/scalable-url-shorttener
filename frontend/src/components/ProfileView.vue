@@ -11,7 +11,9 @@ import {
 import PasswordInput from './PasswordInput.vue'
 import RoleBadge from './RoleBadge.vue'
 import AccessManagementPanel from './AccessManagementPanel.vue'
+import AdminPanel from './AdminPanel.vue'
 import AnalyticsPanel from './AnalyticsPanel.vue'
+import DeveloperPanel from './DeveloperPanel.vue'
 import DomainsPanel from './DomainsPanel.vue'
 import LinkManagementPanel from './LinkManagementPanel.vue'
 import UrlShortenerPanel from './UrlShortenerPanel.vue'
@@ -21,6 +23,8 @@ type ProfileTab =
     | 'links'
     | 'analytics'
     | 'domains'
+    | 'developer'
+    | 'admin'
     | 'profile'
     | 'password'
     | 'access'
@@ -31,6 +35,7 @@ interface NavItem {
     label: string
     description: string
     group: 'workspace' | 'settings'
+    adminOnly?: boolean
     danger?: boolean
 }
 
@@ -60,6 +65,19 @@ const NAV_ITEMS: NavItem[] = [
         group: 'workspace',
     },
     {
+        id: 'developer',
+        label: 'Developer',
+        description: 'API key, usage & webhook',
+        group: 'workspace',
+    },
+    {
+        id: 'admin',
+        label: 'Admin',
+        description: 'Moderasi, abuse & sistem',
+        group: 'workspace',
+        adminOnly: true,
+    },
+    {
         id: 'profile',
         label: 'Profil',
         description: 'Data diri & identitas',
@@ -86,8 +104,11 @@ const NAV_ITEMS: NavItem[] = [
     },
 ]
 
-const workspaceNav = NAV_ITEMS.filter((item) => item.group === 'workspace')
-const settingsNav = NAV_ITEMS.filter((item) => item.group === 'settings')
+const visibleNav = computed(() =>
+    NAV_ITEMS.filter((item) => !item.adminOnly || props.user.role === 'admin'),
+)
+const workspaceNav = computed(() => visibleNav.value.filter((item) => item.group === 'workspace'))
+const settingsNav = computed(() => visibleNav.value.filter((item) => item.group === 'settings'))
 
 const props = withDefaults(
     defineProps<{
@@ -511,7 +532,7 @@ function navIconClass(item: NavItem) {
                 class="no-scrollbar mb-4 flex gap-2 overflow-x-auto pb-1 lg:hidden"
             >
                 <button
-                    v-for="item in NAV_ITEMS"
+                    v-for="item in visibleNav"
                     :key="item.id"
                     type="button"
                     role="tab"
@@ -548,6 +569,14 @@ function navIconClass(item: NavItem) {
                         <circle cx="12" cy="12" r="10" />
                         <line x1="2" y1="12" x2="22" y2="12" />
                         <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+                    </svg>
+                    <svg v-else-if="item.id === 'developer'" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="16 18 22 12 16 6" />
+                        <polyline points="8 6 2 12 8 18" />
+                    </svg>
+                    <svg v-else-if="item.id === 'admin'" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z" />
+                        <path d="m9 12 2 2 4-4" />
                     </svg>
                     <svg v-else-if="item.id === 'profile'" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
@@ -621,6 +650,14 @@ function navIconClass(item: NavItem) {
                                 <svg v-else-if="item.id === 'analytics'" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                     <path d="M3 3v18h18" />
                                     <path d="m19 9-5 5-4-4-3 3" />
+                                </svg>
+                                <svg v-else-if="item.id === 'developer'" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="16 18 22 12 16 6" />
+                                    <polyline points="8 6 2 12 8 18" />
+                                </svg>
+                                <svg v-else-if="item.id === 'admin'" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z" />
+                                    <path d="m9 12 2 2 4-4" />
                                 </svg>
                                 <svg v-else class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                     <circle cx="12" cy="12" r="10" />
@@ -712,6 +749,14 @@ function navIconClass(item: NavItem) {
                                     <line x1="2" y1="12" x2="22" y2="12" />
                                     <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
                                 </svg>
+                                <svg v-else-if="activeTab === 'developer'" class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="16 18 22 12 16 6" />
+                                    <polyline points="8 6 2 12 8 18" />
+                                </svg>
+                                <svg v-else-if="activeTab === 'admin'" class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z" />
+                                    <path d="m9 12 2 2 4-4" />
+                                </svg>
                                 <svg v-else-if="activeTab === 'profile'" class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                     <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
                                     <circle cx="12" cy="7" r="4" />
@@ -791,6 +836,24 @@ function navIconClass(item: NavItem) {
                             <!-- Tab: Custom Domains -->
                             <DomainsPanel
                                 v-else-if="activeTab === 'domains'"
+                                :current-user="user"
+                                @error="(msg) => { clearStatus(); errorMessage = msg }"
+                                @success="(msg) => { clearStatus(); successMessage = msg }"
+                                @clear-status="clearStatus"
+                            />
+
+                            <!-- Tab: Developer API -->
+                            <DeveloperPanel
+                                v-else-if="activeTab === 'developer'"
+                                :current-user="user"
+                                @error="(msg) => { clearStatus(); errorMessage = msg }"
+                                @success="(msg) => { clearStatus(); successMessage = msg }"
+                                @clear-status="clearStatus"
+                            />
+
+                            <!-- Tab: Administration -->
+                            <AdminPanel
+                                v-else-if="activeTab === 'admin' && user.role === 'admin'"
                                 :current-user="user"
                                 @error="(msg) => { clearStatus(); errorMessage = msg }"
                                 @success="(msg) => { clearStatus(); successMessage = msg }"

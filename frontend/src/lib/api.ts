@@ -10,6 +10,9 @@ export interface User {
     email: string
     username: string
     role: AccountRole
+    isSuspended?: boolean
+    suspendedAt?: string | null
+    suspendedReason?: string
     createdAt: string
     updatedAt: string
 }
@@ -1042,4 +1045,451 @@ export function getAnalyticsStreamUrl(opts?: {
     if (opts?.linkId) query.set('linkId', opts.linkId)
     const str = query.toString()
     return `${API_BASE_URL}/api/analytics/stream${str ? `?${str}` : ''}`
+}
+
+// ---------- Developer API (4.1 - 4.4) ----------
+
+export interface ApiKeyItem {
+    id: string
+    userId: string
+    ownerEmail?: string
+    ownerUsername?: string
+    name: string
+    keyPrefix: string
+    scopes: string[]
+    rateLimitPerMin: number
+    dailyQuota: number
+    requestsCount: number
+    lastUsedAt?: string | null
+    expiresAt?: string | null
+    revokedAt?: string | null
+    isActive: boolean
+    createdAt: string
+}
+
+export interface CreateApiKeyPayload {
+    name: string
+    scopes?: string[]
+    rateLimitPerMin?: number
+    dailyQuota?: number
+    expiresAt?: string | null
+}
+
+export interface CreateApiKeyResponse {
+    message: string
+    apiKey: ApiKeyItem
+    key: string
+}
+
+export function listApiKeysApi(scope?: '' | 'all'): Promise<{ keys: ApiKeyItem[] }> {
+    const q = scope === 'all' ? '?scope=all' : ''
+    return request<{ keys: ApiKeyItem[] }>(`/api/developer/keys${q}`)
+}
+
+export function createApiKeyApi(payload: CreateApiKeyPayload): Promise<CreateApiKeyResponse> {
+    return request<CreateApiKeyResponse>('/api/developer/keys', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    })
+}
+
+export function revokeApiKeyApi(id: string): Promise<{ message: string; apiKey: ApiKeyItem }> {
+    return request<{ message: string; apiKey: ApiKeyItem }>(
+        `/api/developer/keys/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+    )
+}
+
+export interface ApiUsageSummary {
+    totalRequests: number
+    requestsToday: number
+    rateLimitedCount: number
+    errorCount: number
+    activeKeys: number
+    avgLatencyMs: number
+}
+
+export interface ApiUsageTrendPoint {
+    day: string
+    requests: number
+    errors: number
+}
+
+export interface KeyUsageBreakdown {
+    apiKeyId: string
+    name: string
+    keyPrefix: string
+    requestsTotal: number
+    requestsToday: number
+    dailyQuota: number
+    rateLimitPerMin: number
+    quotaUsedPct: number
+    isActive: boolean
+    lastUsedAt?: string | null
+}
+
+export interface ApiUsageLogItem {
+    id: string
+    apiKeyId: string
+    keyName?: string
+    keyPrefix?: string
+    method: string
+    path: string
+    statusCode: number
+    latencyMs: number
+    ipAddress?: string
+    requestedAt: string
+}
+
+export interface ApiUsageReportResponse {
+    summary: ApiUsageSummary
+    trends: ApiUsageTrendPoint[]
+    perKey: KeyUsageBreakdown[]
+    history: ApiUsageLogItem[]
+}
+
+export function getApiUsageReportApi(opts?: {
+    keyId?: string
+    scope?: '' | 'all'
+}): Promise<ApiUsageReportResponse> {
+    const q = new URLSearchParams()
+    if (opts?.keyId) q.set('keyId', opts.keyId)
+    if (opts?.scope === 'all') q.set('scope', 'all')
+    const str = q.toString()
+    return request<ApiUsageReportResponse>(`/api/developer/usage${str ? `?${str}` : ''}`)
+}
+
+export interface WebhookItem {
+    id: string
+    userId: string
+    name: string
+    url: string
+    secret?: string
+    events: string[]
+    isActive: boolean
+    lastTriggeredAt?: string | null
+    lastStatusCode?: number | null
+    createdAt: string
+    updatedAt: string
+}
+
+export interface WebhookDeliveryItem {
+    id: string
+    webhookId: string
+    eventType: string
+    statusCode?: number | null
+    success: boolean
+    responseTimeMs: number
+    errorMessage?: string
+    deliveredAt: string
+}
+
+export function listWebhooksApi(): Promise<{ webhooks: WebhookItem[] }> {
+    return request<{ webhooks: WebhookItem[] }>('/api/developer/webhooks')
+}
+
+export function createWebhookApi(payload: {
+    name: string
+    url: string
+    events: string[]
+}): Promise<{ message: string; webhook: WebhookItem }> {
+    return request<{ message: string; webhook: WebhookItem }>('/api/developer/webhooks', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    })
+}
+
+export function updateWebhookApi(
+    id: string,
+    payload: { name?: string; url?: string; events?: string[]; isActive?: boolean },
+): Promise<{ message: string; webhook: WebhookItem }> {
+    return request<{ message: string; webhook: WebhookItem }>(
+        `/api/developer/webhooks/${encodeURIComponent(id)}`,
+        { method: 'PUT', body: JSON.stringify(payload) },
+    )
+}
+
+export function deleteWebhookApi(id: string): Promise<{ message: string }> {
+    return request<{ message: string }>(
+        `/api/developer/webhooks/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+    )
+}
+
+export function testWebhookApi(
+    id: string,
+): Promise<{ message: string; delivery: WebhookDeliveryItem }> {
+    return request<{ message: string; delivery: WebhookDeliveryItem }>(
+        `/api/developer/webhooks/${encodeURIComponent(id)}/test`,
+        { method: 'POST' },
+    )
+}
+
+export function listWebhookDeliveriesApi(
+    id: string,
+): Promise<{ deliveries: WebhookDeliveryItem[] }> {
+    return request<{ deliveries: WebhookDeliveryItem[] }>(
+        `/api/developer/webhooks/${encodeURIComponent(id)}/deliveries`,
+    )
+}
+
+export function getOpenApiSpecUrl(): string {
+    return `${API_BASE_URL}/api/openapi.json`
+}
+
+export function getOpenApiSpecApi(): Promise<Record<string, unknown>> {
+    return request<Record<string, unknown>>('/api/openapi.json')
+}
+
+// ---------- Administration & Abuse (5.1 - 5.4) ----------
+
+export interface AdminUserSummary {
+    total: number
+    active: number
+    suspended: number
+    admins: number
+}
+
+export function listAdminUsersApi(params?: {
+    search?: string
+    status?: string
+    role?: string
+}): Promise<{ users: User[]; summary: AdminUserSummary }> {
+    const q = new URLSearchParams()
+    if (params?.search?.trim()) q.set('search', params.search.trim())
+    if (params?.status?.trim()) q.set('status', params.status.trim())
+    if (params?.role?.trim()) q.set('role', params.role.trim())
+    const str = q.toString()
+    return request<{ users: User[]; summary: AdminUserSummary }>(
+        `/api/admin/users/directory${str ? `?${str}` : ''}`,
+    )
+}
+
+export function suspendUserApi(
+    id: string,
+    reason: string,
+): Promise<{ message: string; user: User }> {
+    return request<{ message: string; user: User }>(
+        `/api/admin/users/${encodeURIComponent(id)}/suspend`,
+        { method: 'POST', body: JSON.stringify({ reason }) },
+    )
+}
+
+export function restoreUserApi(id: string): Promise<{ message: string; user: User }> {
+    return request<{ message: string; user: User }>(
+        `/api/admin/users/${encodeURIComponent(id)}/restore`,
+        { method: 'POST' },
+    )
+}
+
+export interface ModeratedLinkItem {
+    id: string
+    code: string
+    domain?: string
+    originalUrl: string
+    clicks: number
+    isActive: boolean
+    isBlocked: boolean
+    isExpired: boolean
+    blockedAt?: string | null
+    blockedReason?: string
+    ownerEmail?: string
+    ownerUsername?: string
+    expiresAt?: string | null
+    createdAt: string
+}
+
+export interface ModerationSummary {
+    total: number
+    active: number
+    blocked: number
+    expired: number
+}
+
+export function listAdminLinksApi(params?: {
+    search?: string
+    status?: string
+    page?: number
+    pageSize?: number
+}): Promise<{ links: ModeratedLinkItem[]; totalFiltered: number; summary: ModerationSummary }> {
+    const q = new URLSearchParams()
+    if (params?.search?.trim()) q.set('search', params.search.trim())
+    if (params?.status?.trim()) q.set('status', params.status.trim())
+    if (params?.page) q.set('page', String(params.page))
+    if (params?.pageSize) q.set('pageSize', String(params.pageSize))
+    const str = q.toString()
+    return request(`/api/admin/links${str ? `?${str}` : ''}`)
+}
+
+export function blockAdminLinkApi(
+    id: string,
+    reason: string,
+): Promise<{ message: string; link: ModeratedLinkItem }> {
+    return request(`/api/admin/links/${encodeURIComponent(id)}/block`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+    })
+}
+
+export function unblockAdminLinkApi(
+    id: string,
+): Promise<{ message: string; link: ModeratedLinkItem }> {
+    return request(`/api/admin/links/${encodeURIComponent(id)}/unblock`, {
+        method: 'POST',
+    })
+}
+
+export function removeAdminLinkApi(id: string): Promise<{ message: string }> {
+    return request(`/api/admin/links/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+    })
+}
+
+export interface AbuseReportItem {
+    id: string
+    shortUrlId?: string | null
+    code: string
+    originalUrl?: string
+    linkBlocked: boolean
+    reporterEmail?: string
+    reason: string
+    details?: string
+    status: 'pending' | 'reviewing' | 'resolved' | 'dismissed'
+    resolutionNote?: string
+    reviewedAt?: string | null
+    resolvedAt?: string | null
+    createdAt: string
+}
+
+export interface AbuseSummary {
+    total: number
+    pending: number
+    reviewing: number
+    resolved: number
+    dismissed: number
+}
+
+export function submitAbuseReportApi(payload: {
+    code: string
+    reason: string
+    details?: string
+    reporterEmail?: string
+}): Promise<{ message: string; report: AbuseReportItem }> {
+    return request('/api/abuse/reports', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    })
+}
+
+export function listAbuseReportsApi(params?: {
+    status?: string
+    search?: string
+}): Promise<{ reports: AbuseReportItem[]; summary: AbuseSummary }> {
+    const q = new URLSearchParams()
+    if (params?.status?.trim()) q.set('status', params.status.trim())
+    if (params?.search?.trim()) q.set('search', params.search.trim())
+    const str = q.toString()
+    return request(`/api/admin/abuse/reports${str ? `?${str}` : ''}`)
+}
+
+export function reviewAbuseReportApi(
+    id: string,
+): Promise<{ message: string; report: AbuseReportItem }> {
+    return request(`/api/admin/abuse/reports/${encodeURIComponent(id)}/review`, {
+        method: 'POST',
+    })
+}
+
+export function resolveAbuseReportApi(
+    id: string,
+    payload: { action: 'resolved' | 'dismissed'; note?: string; blockLink?: boolean },
+): Promise<{ message: string; report: AbuseReportItem }> {
+    return request(`/api/admin/abuse/reports/${encodeURIComponent(id)}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+    })
+}
+
+export interface SystemOverviewResponse {
+    totalUsers: number
+    suspendedUsers: number
+    adminUsers: number
+    totalLinks: number
+    activeLinks: number
+    blockedLinks: number
+    expiredLinks: number
+    totalClicks: number
+    clicks24h: number
+    botClicks24h: number
+    activeApiKeys: number
+    apiRequests24h: number
+    activeWebhooks: number
+    pendingAbuseCount: number
+}
+
+export interface SystemTrafficPoint {
+    bucket: string
+    clicks: number
+    uniqueVisitors: number
+    botClicks: number
+    apiRequests: number
+}
+
+export interface SystemHealthResponse {
+    status: string
+    databaseStatus: string
+    databaseLatencyMs: number
+    uptimeSeconds: number
+    goVersion: string
+    goroutines: number
+    memoryAllocMb: number
+    memorySysMb: number
+    numCpu: number
+    dbOpenConns: number
+    dbIdleConns: number
+    dbMaxConns: number
+    sseSubscribers: number
+    checkedAt: string
+}
+
+export interface AuditLogItem {
+    id: string
+    actorId?: string | null
+    actorEmail?: string
+    actorRole: string
+    action: string
+    targetType: string
+    targetId?: string
+    details?: unknown
+    ipAddress?: string
+    createdAt: string
+}
+
+export function getSystemOverviewApi(): Promise<SystemOverviewResponse> {
+    return request('/api/admin/system/overview')
+}
+
+export function getSystemTrafficApi(
+    range: '24h' | '7d' | '30d' = '24h',
+): Promise<{ bucket: string; points: SystemTrafficPoint[] }> {
+    return request(`/api/admin/system/traffic?range=${range}`)
+}
+
+export function getSystemHealthApi(): Promise<SystemHealthResponse> {
+    return request('/api/admin/system/health')
+}
+
+export function listAuditLogsApi(params?: {
+    action?: string
+    targetType?: string
+    search?: string
+    limit?: number
+}): Promise<{ logs: AuditLogItem[] }> {
+    const q = new URLSearchParams()
+    if (params?.action?.trim()) q.set('action', params.action.trim())
+    if (params?.targetType?.trim()) q.set('targetType', params.targetType.trim())
+    if (params?.search?.trim()) q.set('search', params.search.trim())
+    if (params?.limit) q.set('limit', String(params.limit))
+    const str = q.toString()
+    return request(`/api/admin/audit-logs${str ? `?${str}` : ''}`)
 }

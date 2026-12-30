@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { ref } from 'vue'
+import AbuseReportModal from './AbuseReportModal.vue'
 import UrlShortenerPanel from './UrlShortenerPanel.vue'
 
 const emit = defineEmits<{
     'go-login': []
     'go-register': []
 }>()
+
+const showAbuseModal = ref(false)
 </script>
 
 <template>
@@ -68,7 +72,17 @@ const emit = defineEmits<{
         </main>
 
         <footer class="border-t border-slate-200/60 bg-white/50 py-5 text-center text-xs font-medium text-slate-500">
-            Ringkas — URL Shortener modern, cepat & aman.
+            <span>Ringkas — URL Shortener modern, cepat & aman.</span>
+            <span class="mx-2 text-slate-300">·</span>
+            <button
+                type="button"
+                class="cursor-pointer font-semibold text-rose-600 hover:underline"
+                @click="showAbuseModal = true"
+            >
+                Laporkan Abuse
+            </button>
         </footer>
+
+        <AbuseReportModal v-if="showAbuseModal" @close="showAbuseModal = false" />
     </div>
 </template>

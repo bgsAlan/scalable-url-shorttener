@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"scalable-url-shortener/backend/internal/auth"
 	"scalable-url-shortener/backend/internal/httpx"
@@ -50,6 +51,53 @@ func (h *Handler) Quota(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, quota)
+}
+
+func clientIPFromRequest(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		return cf
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first, _, _ := strings.Cut(xff, ",")
+		if trimmed := strings.TrimSpace(first); trimmed != "" {
+			return trimmed
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return remote
+	}
+	return strings.TrimSpace(host)
+}
+
+func firstNonEmptyHeader(r *http.Request, names ...string) string {
+	for _, name := range names {
+		if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func buildClickMeta(r *http.Request, shortURLID string, ownerID *string, code, destinationURL string, redirectStatus int) ClickMeta {
+	return ClickMeta{
+		ShortURLID:     shortURLID,
+		OwnerID:        ownerID,
+		Code:           code,
+		DestinationURL: destinationURL,
+		RedirectStatus: redirectStatus,
+		ClientIP:       clientIPFromRequest(r),
+		UserAgent:      r.UserAgent(),
+		Referrer:       r.Referer(),
+		RawQuery:       r.URL.RawQuery,
+		CountryHeader:  firstNonEmptyHeader(r, "CF-IPCountry", "X-Vercel-IP-Country", "X-Country-Code", "X-Geo-Country"),
+		CityHeader:     firstNonEmptyHeader(r, "CF-IPCity", "X-Vercel-IP-City", "X-City", "X-Geo-City"),
+		ClickedAt:      time.Now().UTC(),
+	}
 }
 
 func guestKeyFromRequest(r *http.Request) string {
@@ -159,6 +207,8 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		Status:       query.Get("status"),
 		LinkStatus:   query.Get("linkStatus"),
 		RedirectCode: redirectCode,
+		Tag:          query.Get("tag"),
+		DomainID:     query.Get("domainId"),
 		SortBy:       query.Get("sortBy"),
 		SortDir:      query.Get("sortDir"),
 		Page:         page,
@@ -344,11 +394,13 @@ func (h *Handler) Unlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.service.UnlockByCode(r.Context(), code, req.Password)
+	resp, err := h.service.UnlockByCodeWithHost(r.Context(), code, req.Password, r.Host)
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
+
+	h.service.RecordClickAsync(buildClickMeta(r, resp.ShortURLID, resp.OwnerID, resp.Code, resp.NormalizedURL, http.StatusOK))
 
 	w.Header().Set("Cache-Control", "no-store")
 	httpx.WriteJSON(w, http.StatusOK, resp)
@@ -424,9 +476,9 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 		err  error
 	)
 	if r.Method == http.MethodHead {
-		item, err = h.service.ResolveForHead(r.Context(), code)
+		item, err = h.service.ResolveForHeadWithHost(r.Context(), code, r.Host)
 	} else {
-		item, err = h.service.ResolveForRedirect(r.Context(), code)
+		item, err = h.service.ResolveForRedirectWithHost(r.Context(), code, r.Host)
 	}
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -442,6 +494,13 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, ErrPasswordRequired) {
+			if wantsHTML(r) {
+				renderUnlockPage(w, http.StatusUnauthorized, unlockPageData{
+					Code:   code,
+					Locked: true,
+				})
+				return
+			}
 			httpx.WriteError(w, http.StatusUnauthorized, ErrPasswordRequired.Error())
 			return
 		}
@@ -468,6 +527,8 @@ func (h *Handler) Redirect(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(statusCode)
 		return
 	}
+
+	h.service.RecordClickAsync(buildClickMeta(r, item.ID, item.UserID, item.Code, item.NormalizedURL, statusCode))
 	http.Redirect(w, r, item.NormalizedURL, statusCode)
 }
 
@@ -499,8 +560,12 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 		httpx.WriteError(w, http.StatusBadRequest, ErrInvalidRedirectCode.Error())
 	case errors.Is(err, ErrUnsafeTarget):
 		httpx.WriteError(w, http.StatusUnprocessableEntity, ErrUnsafeTarget.Error())
-	case errors.Is(err, ErrNotFound):
-		httpx.WriteError(w, http.StatusNotFound, ErrNotFound.Error())
+	case errors.Is(err, ErrNotFound), errors.Is(err, ErrTagNotFound):
+		httpx.WriteError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrTagTaken):
+		httpx.WriteError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrInvalidTag):
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrLinkInactive):
 		httpx.WriteError(w, http.StatusLocked, ErrLinkInactive.Error())
 	case errors.Is(err, ErrExpired):

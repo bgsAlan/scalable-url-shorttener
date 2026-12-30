@@ -79,6 +79,8 @@ type ShortURL struct {
 	ID                 string      `json:"id"`
 	UserID             *string     `json:"userId,omitempty"`
 	Owner              *LinkOwner  `json:"owner,omitempty"`
+	DomainID           *string     `json:"domainId,omitempty"`
+	Domain             string      `json:"domain,omitempty"`
 	Code               string      `json:"code"`
 	OriginalURL        string      `json:"originalUrl"`
 	NormalizedURL      string      `json:"normalizedUrl"`
@@ -97,6 +99,7 @@ type ShortURL struct {
 	HasPassword        bool        `json:"hasPassword"`
 	RedirectCode       int         `json:"redirectCode"`
 	LastAccessedAt     *time.Time  `json:"lastAccessedAt,omitempty"`
+	Tags               []Tag       `json:"tags,omitempty"`
 	CreatedAt          time.Time   `json:"createdAt"`
 	UpdatedAt          time.Time   `json:"updatedAt"`
 }
@@ -159,9 +162,11 @@ type CreateRequest struct {
 	CodeLength         int     `json:"codeLength"`
 	PreferredCode      string  `json:"preferredCode"`
 	SimulateCollisions bool    `json:"simulateCollisions"`
-	ExpiresAt          *string `json:"expiresAt,omitempty"`    // RFC3339, null/kosong = tidak kedaluwarsa
-	Password           *string `json:"password,omitempty"`     // null/kosong = publik (tanpa password)
-	RedirectCode       int     `json:"redirectCode,omitempty"` // 0 = default 302; boleh 301, 302, atau 307
+	ExpiresAt          *string  `json:"expiresAt,omitempty"`    // RFC3339, null/kosong = tidak kedaluwarsa
+	Password           *string  `json:"password,omitempty"`     // null/kosong = publik (tanpa password)
+	RedirectCode       int      `json:"redirectCode,omitempty"` // 0 = default 302; boleh 301, 302, atau 307
+	DomainID           *string  `json:"domainId,omitempty"`     // null/kosong = domain default aplikasi
+	Tags               []string `json:"tags,omitempty"`
 }
 
 // PatchString membedakan field JSON yang tidak dikirim (Set=false)
@@ -191,6 +196,8 @@ type UpdateLinkRequest struct {
 	ExpiresAt    PatchString `json:"expiresAt"`
 	Password     PatchString `json:"password"`
 	RedirectCode *int        `json:"redirectCode,omitempty"`
+	DomainID     PatchString `json:"domainId"`
+	Tags         *[]string   `json:"tags,omitempty"` // nil = tidak diubah, [] = hapus semua tag
 }
 
 type UpdateLinkResponse struct {
@@ -209,6 +216,8 @@ type LinkUpdateParams struct {
 	PasswordHash    *string
 	UpdateRedirect  bool
 	RedirectCode    int
+	UpdateDomain    bool
+	DomainID        *string
 }
 
 type SetActiveResponse struct {
@@ -248,12 +257,14 @@ type UnlockRequest struct {
 }
 
 type UnlockResponse struct {
-	Code            string `json:"code"`
-	OriginalURL     string `json:"originalUrl"`
-	NormalizedURL   string `json:"normalizedUrl"`
-	DestinationHost string `json:"destinationHost"`
-	Clicks          int64  `json:"clicks"`
-	RedirectPath    string `json:"redirectPath"`
+	ShortURLID      string  `json:"-"`
+	OwnerID         *string `json:"-"`
+	Code            string  `json:"code"`
+	OriginalURL     string  `json:"originalUrl"`
+	NormalizedURL   string  `json:"normalizedUrl"`
+	DestinationHost string  `json:"destinationHost"`
+	Clicks          int64   `json:"clicks"`
+	RedirectPath    string  `json:"redirectPath"`
 }
 
 type GuestQuota struct {
@@ -355,6 +366,8 @@ type ListFilter struct {
 	StatusFilter string // "" | "active" | "expired" | "protected" | "public"
 	LinkStatus   string // "" | "active" | "redirect" | "broken" | "timeout" | "unreachable" | "unsafe" | "unchecked"
 	RedirectCode int    // 0 means any; otherwise 301 | 302 | 307
+	Tag          string // filter by tag slug
+	DomainID     string // "" = any, "default" = default domain (NULL), otherwise custom domain UUID
 	SortBy       string // created_at | updated_at | clicks | code | expires_at | last_accessed_at
 	SortDir      string // asc | desc
 	Page         int
@@ -368,6 +381,8 @@ type ListQuery struct {
 	Status       string
 	LinkStatus   string
 	RedirectCode int
+	Tag          string
+	DomainID     string
 	SortBy       string
 	SortDir      string
 	Page         int

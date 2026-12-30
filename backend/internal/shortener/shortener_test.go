@@ -23,15 +23,30 @@ import (
 type memoryRepo struct {
 	mu         sync.Mutex
 	items      map[string]ShortURL
-	byCode     map[string]string // lower(code) -> id
+	byCode     map[string]string // lower(domainID)|lower(code) -> id
+	tags       map[string]Tag
+	linkTags   map[string][]string // linkID -> []tagID
 	guestUsage map[string]int
 	nextSeq    int
+}
+
+func memCodeKey(domainID, code string) string {
+	return strings.ToLower(strings.TrimSpace(domainID)) + "|" + strings.ToLower(strings.TrimSpace(code))
+}
+
+func memDomainID(ptr *string) string {
+	if ptr == nil {
+		return ""
+	}
+	return strings.TrimSpace(*ptr)
 }
 
 func newMemoryRepo(seed ...ShortURL) *memoryRepo {
 	m := &memoryRepo{
 		items:      make(map[string]ShortURL, len(seed)),
 		byCode:     make(map[string]string, len(seed)),
+		tags:       make(map[string]Tag),
+		linkTags:   make(map[string][]string),
 		guestUsage: make(map[string]int),
 	}
 	for _, s := range seed {
@@ -51,7 +66,7 @@ func newMemoryRepo(seed ...ShortURL) *memoryRepo {
 		s.IsActive = true
 		s.HasPassword = s.PasswordHash != nil && *s.PasswordHash != ""
 		m.items[s.ID] = s
-		m.byCode[strings.ToLower(s.Code)] = s.ID
+		m.byCode[memCodeKey(memDomainID(s.DomainID), s.Code)] = s.ID
 	}
 	return m
 }
@@ -60,7 +75,7 @@ func (m *memoryRepo) Create(_ context.Context, item ShortURL) (ShortURL, error) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	key := strings.ToLower(item.Code)
+	key := memCodeKey(memDomainID(item.DomainID), item.Code)
 	if _, exists := m.byCode[key]; exists {
 		return ShortURL{}, ErrCodeTaken
 	}
@@ -80,17 +95,25 @@ func (m *memoryRepo) Create(_ context.Context, item ShortURL) (ShortURL, error) 
 	return item, nil
 }
 
-func (m *memoryRepo) ExistsByCode(_ context.Context, code string) (bool, error) {
+func (m *memoryRepo) ExistsByCode(ctx context.Context, code string) (bool, error) {
+	return m.ExistsByCodeInDomain(ctx, code, "")
+}
+
+func (m *memoryRepo) ExistsByCodeInDomain(_ context.Context, code string, domainID string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, exists := m.byCode[strings.ToLower(strings.TrimSpace(code))]
+	_, exists := m.byCode[memCodeKey(domainID, code)]
 	return exists, nil
 }
 
-func (m *memoryRepo) FindByCode(_ context.Context, code string) (ShortURL, error) {
+func (m *memoryRepo) FindByCode(ctx context.Context, code string) (ShortURL, error) {
+	return m.FindByCodeInDomain(ctx, code, "")
+}
+
+func (m *memoryRepo) FindByCodeInDomain(_ context.Context, code string, domainID string) (ShortURL, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	id, ok := m.byCode[strings.ToLower(strings.TrimSpace(code))]
+	id, ok := m.byCode[memCodeKey(domainID, code)]
 	if !ok {
 		return ShortURL{}, ErrNotFound
 	}
@@ -116,7 +139,22 @@ func (m *memoryRepo) FindByIDWithOwner(_ context.Context, id string) (ShortURL, 
 	}
 	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
 	item.IsExpired = IsExpired(item.ExpiresAt, time.Now().UTC())
+	item.Tags = m.tagsForLinkLocked(item.ID)
 	return item, nil
+}
+
+func (m *memoryRepo) tagsForLinkLocked(linkID string) []Tag {
+	ids := m.linkTags[linkID]
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]Tag, 0, len(ids))
+	for _, tid := range ids {
+		if t, ok := m.tags[tid]; ok {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (m *memoryRepo) List(_ context.Context, filter ListFilter) ([]ShortURL, URLSummary, error) {
@@ -191,6 +229,28 @@ func (m *memoryRepo) List(_ context.Context, filter ListFilter) ([]ShortURL, URL
 		}
 		if filter.RedirectCode != 0 && item.RedirectCode != filter.RedirectCode {
 			continue
+		}
+		item.Tags = m.tagsForLinkLocked(item.ID)
+		if tagFilter := strings.ToLower(strings.TrimSpace(filter.Tag)); tagFilter != "" {
+			matched := false
+			for _, t := range item.Tags {
+				if strings.ToLower(t.Slug) == tagFilter {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if domainFilter := strings.TrimSpace(filter.DomainID); domainFilter != "" {
+			if strings.EqualFold(domainFilter, "default") {
+				if item.DomainID != nil && *item.DomainID != "" {
+					continue
+				}
+			} else if item.DomainID == nil || *item.DomainID != domainFilter {
+				continue
+			}
 		}
 		if query != "" {
 			haystack := item.Code + " " + item.OriginalURL + " " + item.NormalizedURL
@@ -292,14 +352,21 @@ func (m *memoryRepo) Update(_ context.Context, id string, params LinkUpdateParam
 	if !ok {
 		return ShortURL{}, ErrNotFound
 	}
-	newKey := strings.ToLower(params.Code)
-	oldKey := strings.ToLower(item.Code)
+	newDomainID := memDomainID(item.DomainID)
+	if params.UpdateDomain {
+		newDomainID = memDomainID(params.DomainID)
+	}
+	newKey := memCodeKey(newDomainID, params.Code)
+	oldKey := memCodeKey(memDomainID(item.DomainID), item.Code)
 	if newKey != oldKey {
 		if _, taken := m.byCode[newKey]; taken {
 			return ShortURL{}, ErrCodeTaken
 		}
 		delete(m.byCode, oldKey)
 		m.byCode[newKey] = id
+	}
+	if params.UpdateDomain {
+		item.DomainID = params.DomainID
 	}
 	item.OriginalURL = params.OriginalURL
 	item.NormalizedURL = params.NormalizedURL
@@ -342,15 +409,20 @@ func (m *memoryRepo) DeleteByID(_ context.Context, id string) error {
 	if !ok {
 		return ErrNotFound
 	}
-	delete(m.byCode, strings.ToLower(item.Code))
+	delete(m.byCode, memCodeKey(memDomainID(item.DomainID), item.Code))
+	delete(m.linkTags, id)
 	delete(m.items, id)
 	return nil
 }
 
-func (m *memoryRepo) ResolveAndIncrementClicks(_ context.Context, code string) (ShortURL, error) {
+func (m *memoryRepo) ResolveAndIncrementClicks(ctx context.Context, code string) (ShortURL, error) {
+	return m.ResolveAndIncrementClicksInDomain(ctx, code, "")
+}
+
+func (m *memoryRepo) ResolveAndIncrementClicksInDomain(_ context.Context, code string, domainID string) (ShortURL, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	id, ok := m.byCode[strings.ToLower(strings.TrimSpace(code))]
+	id, ok := m.byCode[memCodeKey(domainID, code)]
 	if !ok {
 		return ShortURL{}, ErrNotFound
 	}
@@ -366,10 +438,14 @@ func (m *memoryRepo) ResolveAndIncrementClicks(_ context.Context, code string) (
 	return item, nil
 }
 
-func (m *memoryRepo) IncrementClicksIfNotExpired(_ context.Context, code string) (ShortURL, error) {
+func (m *memoryRepo) IncrementClicksIfNotExpired(ctx context.Context, code string) (ShortURL, error) {
+	return m.IncrementClicksIfNotExpiredInDomain(ctx, code, "")
+}
+
+func (m *memoryRepo) IncrementClicksIfNotExpiredInDomain(_ context.Context, code string, domainID string) (ShortURL, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	id, ok := m.byCode[strings.ToLower(strings.TrimSpace(code))]
+	id, ok := m.byCode[memCodeKey(domainID, code)]
 	if !ok {
 		return ShortURL{}, ErrNotFound
 	}
@@ -483,6 +559,131 @@ func (m *memoryRepo) ReleaseGuestQuota(_ context.Context, guestKey string) error
 		m.guestUsage[guestKey]--
 	}
 	return nil
+}
+
+func (m *memoryRepo) ListTagsByUser(_ context.Context, userID string) ([]Tag, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	counts := make(map[string]int)
+	for _, ids := range m.linkTags {
+		for _, tid := range ids {
+			counts[tid]++
+		}
+	}
+	out := make([]Tag, 0)
+	for _, t := range m.tags {
+		if t.UserID != userID {
+			continue
+		}
+		t.LinkCount = counts[t.ID]
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out, nil
+}
+
+func (m *memoryRepo) CreateTag(_ context.Context, userID, name, slug string) (Tag, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.tags {
+		if existing.UserID == userID && strings.EqualFold(existing.Slug, slug) {
+			return Tag{}, ErrTagTaken
+		}
+	}
+	m.nextSeq++
+	now := time.Now().UTC()
+	t := Tag{
+		ID:        fmt.Sprintf("tag-%d", m.nextSeq),
+		UserID:    userID,
+		Name:      name,
+		Slug:      strings.ToLower(slug),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	m.tags[t.ID] = t
+	return t, nil
+}
+
+func (m *memoryRepo) FindTagByID(_ context.Context, tagID string) (Tag, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tags[tagID]
+	if !ok {
+		return Tag{}, ErrTagNotFound
+	}
+	return t, nil
+}
+
+func (m *memoryRepo) DeleteTagByID(_ context.Context, tagID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tags[tagID]; !ok {
+		return ErrTagNotFound
+	}
+	delete(m.tags, tagID)
+	for linkID, ids := range m.linkTags {
+		filtered := ids[:0]
+		for _, id := range ids {
+			if id != tagID {
+				filtered = append(filtered, id)
+			}
+		}
+		m.linkTags[linkID] = filtered
+	}
+	return nil
+}
+
+func (m *memoryRepo) SetTagsForLink(_ context.Context, userID, linkID string, tags []Tag) ([]Tag, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	persisted := make([]Tag, 0, len(tags))
+	ids := make([]string, 0, len(tags))
+	now := time.Now().UTC()
+
+	for _, t := range tags {
+		var found *Tag
+		for id, existing := range m.tags {
+			if existing.UserID == userID && strings.EqualFold(existing.Slug, t.Slug) {
+				existing.Name = t.Name
+				existing.UpdatedAt = now
+				m.tags[id] = existing
+				cp := existing
+				found = &cp
+				break
+			}
+		}
+		if found == nil {
+			m.nextSeq++
+			created := Tag{
+				ID:        fmt.Sprintf("tag-%d", m.nextSeq),
+				UserID:    userID,
+				Name:      t.Name,
+				Slug:      strings.ToLower(t.Slug),
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			m.tags[created.ID] = created
+			found = &created
+		}
+		persisted = append(persisted, *found)
+		ids = append(ids, found.ID)
+	}
+	m.linkTags[linkID] = ids
+	return persisted, nil
+}
+
+func (m *memoryRepo) GetTagsForLinks(_ context.Context, linkIDs []string) (map[string][]Tag, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string][]Tag, len(linkIDs))
+	for _, id := range linkIDs {
+		if tags := m.tagsForLinkLocked(id); len(tags) > 0 {
+			out[id] = tags
+		}
+	}
+	return out, nil
 }
 
 func strPtr(s string) *string { return &s }

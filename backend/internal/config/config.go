@@ -13,6 +13,7 @@ import (
 type Config struct {
 	AppEnv             string
 	Port               string
+	PublicBaseURL      string
 	DatabaseURL        string
 	JWTSecret          string
 	JWTIssuer          string
@@ -43,9 +44,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	port := getEnv("PORT", "8080")
 	cfg := Config{
 		AppEnv:             appEnv,
-		Port:               getEnv("PORT", "8080"),
+		Port:               port,
+		PublicBaseURL:      strings.TrimRight(getEnv("PUBLIC_BASE_URL", "http://localhost:"+port), "/"),
 		DatabaseURL:        getEnv("DATABASE_URL", "postgres://app_user:dev_secret_change_me@localhost:5432/urlshortener?sslmode=disable"),
 		JWTSecret:          os.Getenv("JWT_SECRET"),
 		JWTIssuer:          getEnv("JWT_ISSUER", "scalable-url-shortener"),

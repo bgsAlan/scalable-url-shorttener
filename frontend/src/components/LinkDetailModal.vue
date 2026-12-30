@@ -23,6 +23,8 @@ const props = defineProps<{
 const emit = defineEmits<{
     close: []
     edit: [item: ShortUrlItem]
+    qr: [item: ShortUrlItem]
+    analytics: [item: ShortUrlItem]
     updated: [item: ShortUrlItem]
     error: [message: string]
     success: [message: string]
@@ -38,7 +40,9 @@ const copiedField = ref<'short' | 'original' | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let fetchSeq = 0
 
-const shortUrl = computed(() => (detail.value ? buildShortUrl(detail.value.code) : ''))
+const shortUrl = computed(() =>
+    detail.value ? buildShortUrl(detail.value.code, detail.value.domain) : '',
+)
 
 const expired = computed(() => {
     if (!detail.value) return false
@@ -306,6 +310,21 @@ onBeforeUnmount(() => {
                             >
                                 {{ detail.hasPassword ? 'Dilindungi Password' : 'Publik' }}
                             </span>
+                            <span
+                                v-if="detail.domain"
+                                class="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-800"
+                            >
+                                {{ detail.domain }}
+                            </span>
+                        </div>
+                        <div v-if="detail.tags?.length" class="mt-2 flex flex-wrap items-center gap-1.5">
+                            <span
+                                v-for="tag in detail.tags"
+                                :key="tag.id"
+                                class="rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700"
+                            >
+                                #{{ tag.name }}
+                            </span>
                         </div>
                     </div>
 
@@ -453,6 +472,24 @@ onBeforeUnmount(() => {
             <!-- Footer -->
             <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-5 py-3">
                 <div class="flex flex-wrap items-center gap-2">
+                    <button
+                        v-if="detail"
+                        type="button"
+                        class="btn-secondary w-auto px-3 py-1.5 text-xs"
+                        :disabled="loading"
+                        @click="emit('analytics', detail)"
+                    >
+                        Analitik
+                    </button>
+                    <button
+                        v-if="detail"
+                        type="button"
+                        class="btn-secondary w-auto px-3 py-1.5 text-xs"
+                        :disabled="loading"
+                        @click="emit('qr', detail)"
+                    >
+                        QR Code
+                    </button>
                     <button
                         v-if="detail"
                         type="button"

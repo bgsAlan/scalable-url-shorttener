@@ -276,6 +276,32 @@ export interface LinkOwner {
     fullName: string
 }
 
+export interface LinkTag {
+    id: string
+    userId?: string
+    name: string
+    slug: string
+    linkCount?: number
+    createdAt: string
+    updatedAt: string
+}
+
+export type CustomDomainStatus = 'pending' | 'verified' | 'failed'
+
+export interface CustomDomainItem {
+    id: string
+    userId: string
+    domain: string
+    status: CustomDomainStatus
+    verificationHost: string
+    verificationValue: string
+    verifiedAt?: string
+    lastCheckedAt?: string
+    lastError?: string
+    createdAt: string
+    updatedAt: string
+}
+
 export interface PaginationMeta {
     page: number
     pageSize: number
@@ -294,6 +320,8 @@ export interface ShortUrlItem {
     id: string
     userId?: string
     owner?: LinkOwner
+    domainId?: string
+    domain?: string
     code: string
     originalUrl: string
     normalizedUrl: string
@@ -311,6 +339,7 @@ export interface ShortUrlItem {
     hasPassword?: boolean
     redirectCode?: RedirectCode
     lastAccessedAt?: string
+    tags?: LinkTag[]
     createdAt: string
     updatedAt: string
 }
@@ -337,6 +366,8 @@ export interface CreateShortUrlApiPayload {
     expiresAt?: string | null
     password?: string
     redirectCode?: RedirectCode
+    domainId?: string | null
+    tags?: string[]
 }
 
 export interface UpdateExpirationResponse {
@@ -360,6 +391,8 @@ export interface UpdateShortUrlPayload {
     expiresAt?: string | null
     password?: string | null
     redirectCode?: RedirectCode
+    domainId?: string | null
+    tags?: string[]
 }
 
 export interface UpdateShortUrlResponse {
@@ -449,6 +482,8 @@ export interface ListShortUrlsParams {
     status?: LinkStateFilter
     linkStatus?: LinkHealthFilter
     redirectCode?: '' | RedirectCode
+    tag?: string
+    domainId?: string
     sortBy?: LinkSortBy
     sortDir?: LinkSortDir
     page?: number
@@ -476,6 +511,12 @@ export function listShortUrlsApi(
     }
     if (params?.redirectCode) {
         query.set('redirectCode', String(params.redirectCode))
+    }
+    if (params?.tag?.trim()) {
+        query.set('tag', params.tag.trim())
+    }
+    if (params?.domainId?.trim()) {
+        query.set('domainId', params.domainId.trim())
     }
     if (params?.sortBy) {
         query.set('sortBy', params.sortBy)
@@ -644,4 +685,361 @@ export function validateLinkStatusByIdApi(
             method: 'POST',
         },
     )
+}
+
+// --- Bulk URL Shortening ---
+
+export interface BulkCreateSummary {
+    total: number
+    succeeded: number
+    failed: number
+}
+
+export interface BulkCreateItemResult {
+    index: number
+    ok: boolean
+    url?: ShortUrlItem
+    retryLog?: string[]
+    error?: string
+    fields?: Record<string, string>
+    collision?: boolean
+    suggestions?: string[]
+}
+
+export interface BulkCreateApiResponse {
+    message: string
+    summary: BulkCreateSummary
+    results: BulkCreateItemResult[]
+}
+
+export async function bulkCreateShortUrlsApi(
+    items: CreateShortUrlApiPayload[],
+): Promise<BulkCreateApiResponse> {
+    const response = await fetch(`${API_BASE_URL}/api/urls/bulk`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+    })
+
+    const data = (await response.json().catch(() => ({}))) as Partial<BulkCreateApiResponse> & ApiErrorBody
+
+    // Backend returns 201 (all ok), 207 (partial), or 400 (all failed with results).
+    if (Array.isArray(data.results) && data.summary) {
+        return {
+            message: data.message ?? '',
+            summary: data.summary,
+            results: data.results,
+        }
+    }
+
+    if (!response.ok) {
+        throw new ApiError(
+            response.status,
+            data.error ?? 'Gagal memproses bulk URL shortening.',
+            { fields: data.fields },
+        )
+    }
+
+    return data as BulkCreateApiResponse
+}
+
+// --- QR Code Generation ---
+
+export type QrFormat = 'png' | 'svg'
+
+export function getQrCodeByCodeUrl(
+    code: string,
+    opts?: { format?: QrFormat; size?: number; download?: boolean },
+): string {
+    const query = new URLSearchParams()
+    if (opts?.format) query.set('format', opts.format)
+    if (opts?.size) query.set('size', String(opts.size))
+    if (opts?.download) query.set('download', 'true')
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return `${API_BASE_URL}/api/urls/qr/${encodeURIComponent(code.trim())}${suffix}`
+}
+
+export function getQrCodeByIdUrl(
+    id: string,
+    opts?: { format?: QrFormat; size?: number; download?: boolean },
+): string {
+    const query = new URLSearchParams()
+    if (opts?.format) query.set('format', opts.format)
+    if (opts?.size) query.set('size', String(opts.size))
+    if (opts?.download) query.set('download', 'true')
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return `${API_BASE_URL}/api/urls/qr/id/${encodeURIComponent(id)}${suffix}`
+}
+
+// --- Link Tagging ---
+
+export function listTagsApi(): Promise<{ tags: LinkTag[] }> {
+    return request<{ tags: LinkTag[] }>('/api/tags')
+}
+
+export function createTagApi(
+    name: string,
+): Promise<{ message: string; tag: LinkTag }> {
+    return request<{ message: string; tag: LinkTag }>('/api/tags', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+    })
+}
+
+export function deleteTagApi(id: string): Promise<{ message: string }> {
+    return request<{ message: string }>(`/api/tags/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+    })
+}
+
+export function updateLinkTagsApi(
+    linkId: string,
+    tags: string[],
+): Promise<{ message: string; urlId: string; tags: LinkTag[] }> {
+    return request<{ message: string; urlId: string; tags: LinkTag[] }>(
+        `/api/urls/${encodeURIComponent(linkId)}/tags`,
+        {
+            method: 'PUT',
+            body: JSON.stringify({ tags }),
+        },
+    )
+}
+
+// --- Custom Domains ---
+
+export function listDomainsApi(
+    scope?: '' | 'all',
+): Promise<{ domains: CustomDomainItem[] }> {
+    const suffix = scope === 'all' ? '?scope=all' : ''
+    return request<{ domains: CustomDomainItem[] }>(`/api/domains${suffix}`)
+}
+
+export function createDomainApi(
+    domain: string,
+): Promise<{ message: string; domain: CustomDomainItem }> {
+    return request<{ message: string; domain: CustomDomainItem }>('/api/domains', {
+        method: 'POST',
+        body: JSON.stringify({ domain }),
+    })
+}
+
+export function getDomainApi(
+    id: string,
+): Promise<{ domain: CustomDomainItem }> {
+    return request<{ domain: CustomDomainItem }>(
+        `/api/domains/${encodeURIComponent(id)}`,
+    )
+}
+
+export interface VerifyDomainResponse {
+    message: string
+    verified: boolean
+    domain: CustomDomainItem
+}
+
+export async function verifyDomainApi(
+    id: string,
+): Promise<VerifyDomainResponse> {
+    const response = await fetch(
+        `${API_BASE_URL}/api/domains/${encodeURIComponent(id)}/verify`,
+        {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+        },
+    )
+    const data = (await response.json().catch(() => ({}))) as Partial<VerifyDomainResponse> & ApiErrorBody
+
+    // Backend returns 200 (verified) or 422 (DNS not matching yet, still with domain payload).
+    if (typeof data.verified === 'boolean' && data.domain) {
+        return {
+            message: data.message ?? '',
+            verified: data.verified,
+            domain: data.domain,
+        }
+    }
+
+    if (!response.ok) {
+        throw new ApiError(
+            response.status,
+            data.error ?? 'Gagal memverifikasi custom domain.',
+        )
+    }
+
+    return data as VerifyDomainResponse
+}
+
+export function deleteDomainApi(id: string): Promise<{ message: string }> {
+    return request<{ message: string }>(
+        `/api/domains/${encodeURIComponent(id)}`,
+        {
+            method: 'DELETE',
+        },
+    )
+}
+
+// --- Analytics ---
+
+export type AnalyticsRangePreset = '24h' | '7d' | '30d' | '90d' | 'all' | 'custom'
+
+export interface ClickEventItem {
+    id: string
+    shortUrlId: string
+    ownerId?: string
+    code: string
+    isBot: boolean
+    botName?: string
+    country: string
+    city?: string
+    deviceType: string
+    browser: string
+    os: string
+    referrerUrl?: string
+    referrerHost?: string
+    trafficSource: string
+    utmSource?: string
+    utmMedium?: string
+    utmCampaign?: string
+    utmTerm?: string
+    utmContent?: string
+    redirectStatus: number
+    clickedAt: string
+}
+
+export interface AnalyticsDateRange {
+    preset: AnalyticsRangePreset
+    from?: string
+    to?: string
+    bucket: 'hour' | 'day'
+}
+
+export interface AnalyticsSummary {
+    totalClicks: number
+    humanClicks: number
+    botClicks: number
+    uniqueVisitors: number
+    activeLinks: number
+    botPercentage: number
+}
+
+export interface TimeSeriesPoint {
+    bucket: string
+    clicks: number
+    uniqueVisitors: number
+    botClicks: number
+}
+
+export interface BreakdownItem {
+    label: string
+    count: number
+    percentage: number
+}
+
+export interface TopLinkItem {
+    shortUrlId: string
+    code: string
+    originalUrl: string
+    domain?: string
+    clicks: number
+    uniqueVisitors: number
+    lastClickedAt?: string
+}
+
+export interface AnalyticsDashboardResponse {
+    range: AnalyticsDateRange
+    includeBots: boolean
+    summary: AnalyticsSummary
+    trends: TimeSeriesPoint[]
+    topLinks: TopLinkItem[]
+    devices: BreakdownItem[]
+    browsers: BreakdownItem[]
+    os: BreakdownItem[]
+    countries: BreakdownItem[]
+    referrers: BreakdownItem[]
+    trafficSources: BreakdownItem[]
+    utmCampaigns: BreakdownItem[]
+    utmSources: BreakdownItem[]
+    utmMediums: BreakdownItem[]
+    recentActivity: ClickEventItem[]
+}
+
+export interface LinkAnalyticsResponse {
+    shortUrlId: string
+    code: string
+    originalUrl: string
+    domain?: string
+    range: AnalyticsDateRange
+    includeBots: boolean
+    summary: AnalyticsSummary
+    trends: TimeSeriesPoint[]
+    devices: BreakdownItem[]
+    browsers: BreakdownItem[]
+    os: BreakdownItem[]
+    countries: BreakdownItem[]
+    referrers: BreakdownItem[]
+    trafficSources: BreakdownItem[]
+    utmCampaigns: BreakdownItem[]
+    utmSources: BreakdownItem[]
+    utmMediums: BreakdownItem[]
+    recentActivity: ClickEventItem[]
+}
+
+export interface AnalyticsQueryParams {
+    range?: Exclude<AnalyticsRangePreset, 'custom'> | ''
+    from?: string
+    to?: string
+    includeBots?: boolean
+    scope?: '' | 'all'
+}
+
+function buildAnalyticsQuery(params?: AnalyticsQueryParams, extra?: Record<string, string>): string {
+    const query = new URLSearchParams()
+    if (params?.range) query.set('range', params.range)
+    if (params?.from?.trim()) query.set('from', params.from.trim())
+    if (params?.to?.trim()) query.set('to', params.to.trim())
+    if (params?.includeBots) query.set('includeBots', 'true')
+    if (params?.scope === 'all') query.set('scope', 'all')
+    if (extra) {
+        for (const [k, v] of Object.entries(extra)) {
+            if (v) query.set(k, v)
+        }
+    }
+    const str = query.toString()
+    return str ? `?${str}` : ''
+}
+
+export function getAnalyticsOverviewApi(
+    params?: AnalyticsQueryParams,
+): Promise<AnalyticsDashboardResponse> {
+    return request<AnalyticsDashboardResponse>(
+        `/api/analytics/overview${buildAnalyticsQuery(params)}`,
+    )
+}
+
+export function getLinkAnalyticsApi(
+    linkId: string,
+    params?: AnalyticsQueryParams,
+): Promise<LinkAnalyticsResponse> {
+    return request<LinkAnalyticsResponse>(
+        `/api/analytics/links/${encodeURIComponent(linkId)}${buildAnalyticsQuery(params)}`,
+    )
+}
+
+export function getAnalyticsExportUrl(
+    params?: AnalyticsQueryParams,
+    linkId?: string,
+): string {
+    return `${API_BASE_URL}/api/analytics/export${buildAnalyticsQuery(params, linkId ? { linkId } : undefined)}`
+}
+
+export function getAnalyticsStreamUrl(opts?: {
+    scope?: '' | 'all'
+    linkId?: string
+}): string {
+    const query = new URLSearchParams()
+    if (opts?.scope === 'all') query.set('scope', 'all')
+    if (opts?.linkId) query.set('linkId', opts.linkId)
+    const str = query.toString()
+    return `${API_BASE_URL}/api/analytics/stream${str ? `?${str}` : ''}`
 }

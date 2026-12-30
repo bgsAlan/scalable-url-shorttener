@@ -181,8 +181,27 @@ export function getShortBaseUrl(): string {
     return 'http://localhost:5173/s'
 }
 
-export function buildShortUrl(code: string): string {
+export function buildShortUrl(code: string, customDomain?: string | null): string {
+    const cleanDomain = customDomain?.trim()
+    if (cleanDomain) {
+        return `https://${cleanDomain}/s/${code}`
+    }
     return `${getShortBaseUrl()}/${code}`
+}
+
+export function parseTagsInput(raw: string): string[] {
+    const parts = raw.split(',')
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const part of parts) {
+        const cleaned = part.replace(/\s+/g, ' ').trim()
+        if (!cleaned) continue
+        const key = cleaned.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        out.push(cleaned)
+    }
+    return out
 }
 
 export function loadGuestHistory(): ShortUrlItem[] {

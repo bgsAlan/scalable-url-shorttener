@@ -7,12 +7,14 @@ import {
     deleteShortUrlApi,
     generateShortCodeApi,
     getGuestQuotaApi,
+    listDomainsApi,
     listShortUrlsApi,
     updateShortUrlExpirationApi,
     updateShortUrlPasswordApi,
     updateShortUrlRedirectCodeApi,
     validateLinkStatusByIdApi,
     type AliasCheckApiResponse,
+    type CustomDomainItem,
     type GuestQuota,
     type RedirectCode,
     type ShortCodeMode,
@@ -32,6 +34,7 @@ import {
     getShortBaseUrl,
     isLinkExpired,
     loadGuestHistory,
+    parseTagsInput,
     saveGuestHistory,
     toDatetimeLocalValue,
     toRfc3339Utc,
@@ -40,10 +43,12 @@ import {
     validateLinkPasswordInput,
     validateOriginalUrl,
 } from '../lib/shortener'
+import BulkShortenerPanel from './BulkShortenerPanel.vue'
 import LinkStatusBadge from './LinkStatusBadge.vue'
+import QrCodeModal from './QrCodeModal.vue'
 import ResolveUrlPanel from './ResolveUrlPanel.vue'
 
-type ShortenerSubTab = 'create' | 'resolve'
+type ShortenerSubTab = 'create' | 'bulk' | 'resolve'
 
 const props = withDefaults(
     defineProps<{
@@ -117,6 +122,16 @@ const editingRedirectId = ref<string | null>(null)
 const editRedirectCode = ref<RedirectCode>(DEFAULT_REDIRECT_CODE)
 const editRedirectError = ref('')
 const updatingRedirectId = ref<string | null>(null)
+
+const showTagOptions = ref(false)
+const tagsInput = ref('')
+const showDomainOptions = ref(false)
+const selectedDomainId = ref('')
+const userDomains = ref<CustomDomainItem[]>([])
+const verifiedDomains = computed(() =>
+    userDomains.value.filter((d) => d.status === 'verified'),
+)
+const qrTarget = ref<{ code: string; linkId?: string; domain?: string } | null>(null)
 
 type ExpirationPreset = 'none' | '1h' | '24h' | '7d' | '30d' | 'custom'
 
@@ -216,6 +231,7 @@ onMounted(() => {
     void refreshPreviewCode()
     if (isAuthenticated.value) {
         void loadServerLinks()
+        void loadUserDomains()
     } else {
         links.value = loadGuestHistory()
         void loadGuestQuota()
@@ -240,8 +256,11 @@ watch(
         adminScope.value = ''
         if (isAuthenticated.value) {
             void loadServerLinks()
+            void loadUserDomains()
         } else {
             links.value = loadGuestHistory()
+            userDomains.value = []
+            selectedDomainId.value = ''
             void loadGuestQuota()
         }
     },
@@ -571,6 +590,16 @@ async function refreshPreviewCode() {
     }
 }
 
+async function loadUserDomains() {
+    if (!isAuthenticated.value) return
+    try {
+        const res = await listDomainsApi()
+        userDomains.value = res.domains
+    } catch {
+        userDomains.value = []
+    }
+}
+
 async function loadServerLinks() {
     if (!isAuthenticated.value) return
     loadingLinks.value = true
@@ -649,6 +678,7 @@ async function handleSubmit() {
     submitting.value = true
     try {
         const mode: ShortCodeMode = useCustomAlias.value ? 'custom' : 'auto'
+        const parsedTags = isAuthenticated.value ? parseTagsInput(tagsInput.value) : []
         const res = await createShortUrlApi({
             originalUrl: originalUrl.value.trim(),
             mode,
@@ -658,6 +688,8 @@ async function handleSubmit() {
             expiresAt: expCheck.iso ?? undefined,
             password: pwCheck.value ?? undefined,
             redirectCode: selectedRedirectCode.value,
+            domainId: isAuthenticated.value && selectedDomainId.value ? selectedDomainId.value : undefined,
+            tags: parsedTags.length > 0 ? parsedTags : undefined,
         })
 
         lastCreated.value = res.url
@@ -683,6 +715,10 @@ async function handleSubmit() {
         showPasswordOptions.value = false
         selectedRedirectCode.value = DEFAULT_REDIRECT_CODE
         showRedirectOptions.value = false
+        tagsInput.value = ''
+        showTagOptions.value = false
+        selectedDomainId.value = ''
+        showDomainOptions.value = false
         void refreshPreviewCode()
     } catch (err) {
         if (err instanceof ApiError) {
@@ -697,8 +733,8 @@ async function handleSubmit() {
     }
 }
 
-async function copyShortUrl(code: string, key: string) {
-    const fullUrl = buildShortUrl(code)
+async function copyShortUrl(code: string, key: string, domain?: string) {
+    const fullUrl = buildShortUrl(code, domain)
     try {
         if (navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(fullUrl)
@@ -842,6 +878,21 @@ function truncateUrl(url: string, max = 52): string {
                     Perpendek
                 </button>
                 <button
+                    v-if="isAuthenticated"
+                    type="button"
+                    role="tab"
+                    :aria-selected="activeSubTab === 'bulk'"
+                    class="cursor-pointer rounded-lg px-4 py-1.5 text-sm font-medium transition"
+                    :class="
+                        activeSubTab === 'bulk'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-500 hover:text-slate-700'
+                    "
+                    @click="activeSubTab = 'bulk'"
+                >
+                    Bulk
+                </button>
+                <button
                     type="button"
                     role="tab"
                     :aria-selected="activeSubTab === 'resolve'"
@@ -893,6 +944,13 @@ function truncateUrl(url: string, max = 52): string {
             v-if="activeSubTab === 'resolve'"
             :initial-code="resolveTargetCode"
             @redirected="handleResolveRedirected"
+        />
+
+        <BulkShortenerPanel
+            v-else-if="activeSubTab === 'bulk' && isAuthenticated"
+            :domains="userDomains"
+            @created="loadServerLinks"
+            @open-qr="(item) => qrTarget = { code: item.code, linkId: item.id, domain: item.domain }"
         />
 
         <template v-else>
@@ -1038,6 +1096,36 @@ function truncateUrl(url: string, max = 52): string {
                                 selectedRedirectCode !== DEFAULT_REDIRECT_CODE
                                     ? `HTTP ${selectedRedirectCode}`
                                     : '+ Redirect'
+                            }}
+                        </button>
+                        <button
+                            v-if="isAuthenticated"
+                            type="button"
+                            class="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium transition"
+                            :class="
+                                showTagOptions || tagsInput.trim()
+                                    ? 'bg-violet-50 text-violet-700'
+                                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                            "
+                            @click="showTagOptions = !showTagOptions"
+                        >
+                            {{ tagsInput.trim() ? 'Tag aktif' : '+ Tag' }}
+                        </button>
+                        <button
+                            v-if="isAuthenticated && verifiedDomains.length > 0"
+                            type="button"
+                            class="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium transition"
+                            :class="
+                                showDomainOptions || selectedDomainId
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                            "
+                            @click="showDomainOptions = !showDomainOptions"
+                        >
+                            {{
+                                selectedDomainId
+                                    ? verifiedDomains.find((d) => d.id === selectedDomainId)?.domain ?? 'Custom Domain'
+                                    : '+ Domain'
                             }}
                         </button>
                     </div>
@@ -1250,6 +1338,48 @@ function truncateUrl(url: string, max = 52): string {
                     </p>
                 </div>
 
+                <!-- Tags Input (expandable) -->
+                <div
+                    v-if="isAuthenticated && showTagOptions"
+                    class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3"
+                >
+                    <input
+                        v-model="tagsInput"
+                        type="text"
+                        placeholder="Pisahkan tag dengan koma (contoh: promo, marketing, 2026)"
+                        class="min-w-[220px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15"
+                    />
+                    <button
+                        v-if="tagsInput"
+                        type="button"
+                        class="cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                        @click="tagsInput = ''"
+                    >
+                        Hapus
+                    </button>
+                </div>
+
+                <!-- Custom Domain Selector (expandable) -->
+                <div
+                    v-if="isAuthenticated && showDomainOptions && verifiedDomains.length > 0"
+                    class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3"
+                >
+                    <span class="text-xs font-medium text-slate-600">Domain:</span>
+                    <select
+                        v-model="selectedDomainId"
+                        class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-primary focus:outline-none"
+                    >
+                        <option value="">Domain Default ({{ shortHost }})</option>
+                        <option
+                            v-for="dom in verifiedDomains"
+                            :key="dom.id"
+                            :value="dom.id"
+                        >
+                            {{ dom.domain }}
+                        </option>
+                    </select>
+                </div>
+
                 <!-- Limit Reached CTA -->
                 <div
                     v-if="isGuestLimitReached"
@@ -1302,13 +1432,13 @@ function truncateUrl(url: string, max = 52): string {
                 <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div class="min-w-0 space-y-1">
                         <a
-                            :href="buildShortUrl(lastCreated.code)"
+                            :href="buildShortUrl(lastCreated.code, lastCreated.domain)"
                             target="_blank"
                             rel="noopener noreferrer"
                             class="block break-all font-mono text-lg font-bold text-primary hover:underline"
                             @click="handleShortLinkClick(lastCreated)"
                         >
-                            {{ buildShortUrl(lastCreated.code) }}
+                            {{ buildShortUrl(lastCreated.code, lastCreated.domain) }}
                         </a>
                         <p class="truncate text-xs text-slate-500">
                             {{ lastCreated.normalizedUrl }}
@@ -1336,6 +1466,13 @@ function truncateUrl(url: string, max = 52): string {
                             >
                                 HTTP {{ lastCreated.redirectCode }}
                             </p>
+                            <p
+                                v-for="tag in lastCreated.tags ?? []"
+                                :key="tag.id"
+                                class="inline-flex items-center rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[11px] font-medium text-violet-700"
+                            >
+                                #{{ tag.name }}
+                            </p>
                         </div>
                     </div>
 
@@ -1343,9 +1480,16 @@ function truncateUrl(url: string, max = 52): string {
                         <button
                             type="button"
                             class="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700"
-                            @click="copyShortUrl(lastCreated.code, `result-${lastCreated.id}`)"
+                            @click="copyShortUrl(lastCreated.code, `result-${lastCreated.id}`, lastCreated.domain)"
                         >
                             {{ copiedKey === `result-${lastCreated.id}` ? 'Tersalin!' : 'Salin' }}
+                        </button>
+                        <button
+                            type="button"
+                            class="cursor-pointer rounded-xl border border-indigo-200 bg-white px-3.5 py-2 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50"
+                            @click="qrTarget = { code: lastCreated.code, linkId: isAuthenticated ? lastCreated.id : undefined, domain: lastCreated.domain }"
+                        >
+                            QR
                         </button>
                         <button
                             type="button"
@@ -1356,7 +1500,7 @@ function truncateUrl(url: string, max = 52): string {
                         </button>
                         <a
                             v-if="!lastCreated.hasPassword"
-                            :href="buildShortUrl(lastCreated.code)"
+                            :href="buildShortUrl(lastCreated.code, lastCreated.domain)"
                             target="_blank"
                             rel="noopener noreferrer"
                             class="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
@@ -1455,13 +1599,13 @@ function truncateUrl(url: string, max = 52): string {
                                     </button>
                                     <a
                                         v-else
-                                        :href="buildShortUrl(item.code)"
+                                        :href="buildShortUrl(item.code, item.domain)"
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         class="font-mono text-sm font-semibold text-primary hover:underline"
                                         @click="handleShortLinkClick(item)"
                                     >
-                                        /s/{{ item.code }}
+                                        {{ item.domain ? `${item.domain}/s/${item.code}` : `/s/${item.code}` }}
                                     </a>
                                     <span
                                         v-if="item.mode === 'custom'"
@@ -1517,6 +1661,13 @@ function truncateUrl(url: string, max = 52): string {
                                         :checked-at="item.lastCheckedAt"
                                         :error="item.lastStatusError"
                                     />
+                                    <span
+                                        v-for="tag in item.tags ?? []"
+                                        :key="tag.id"
+                                        class="rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700"
+                                    >
+                                        #{{ tag.name }}
+                                    </span>
                                 </div>
                                 <p class="truncate text-xs text-slate-500" :title="item.normalizedUrl">
                                     {{ truncateUrl(item.normalizedUrl) }}
@@ -1601,6 +1752,13 @@ function truncateUrl(url: string, max = 52): string {
                                     </button>
                                     <button
                                         type="button"
+                                        class="cursor-pointer text-indigo-700 hover:text-indigo-900"
+                                        @click="qrTarget = { code: item.code, linkId: isAuthenticated ? item.id : undefined, domain: item.domain }"
+                                    >
+                                        QR
+                                    </button>
+                                    <button
+                                        type="button"
                                         class="cursor-pointer text-slate-500 hover:text-slate-900"
                                         @click="openResolveForCode(item.code)"
                                     >
@@ -1609,7 +1767,7 @@ function truncateUrl(url: string, max = 52): string {
                                     <button
                                         type="button"
                                         class="cursor-pointer text-primary hover:text-primary-hover"
-                                        @click="copyShortUrl(item.code, item.id)"
+                                        @click="copyShortUrl(item.code, item.id, item.domain)"
                                     >
                                         {{ copiedKey === item.id ? 'Tersalin!' : 'Salin' }}
                                     </button>
@@ -1812,5 +1970,13 @@ function truncateUrl(url: string, max = 52): string {
                 </ul>
             </section>
         </template>
+
+        <QrCodeModal
+            v-if="qrTarget"
+            :code="qrTarget.code"
+            :link-id="qrTarget.linkId"
+            :domain="qrTarget.domain"
+            @close="qrTarget = null"
+        />
     </div>
 </template>

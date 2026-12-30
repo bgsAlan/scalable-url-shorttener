@@ -10,18 +10,21 @@ const meta = computed(() => {
     switch (props.role) {
         case 'admin':
             return {
-                label: 'Administrator',
-                classes: 'border-amber-200 bg-amber-50 text-amber-800',
+                label: 'Admin',
+                classes: 'border-amber-200/90 bg-amber-50 text-amber-800',
+                dot: 'bg-amber-500',
             }
         case 'user':
             return {
-                label: 'User',
-                classes: 'border-indigo-200 bg-indigo-50 text-indigo-700',
+                label: 'Pro',
+                classes: 'border-indigo-200/90 bg-indigo-50 text-indigo-700',
+                dot: 'bg-indigo-500',
             }
         default:
             return {
                 label: 'Guest',
                 classes: 'border-slate-200 bg-slate-100 text-slate-700',
+                dot: 'bg-slate-400',
             }
     }
 })
@@ -29,9 +32,10 @@ const meta = computed(() => {
 
 <template>
     <span
-        class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap"
+        class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap"
         :class="meta.classes"
     >
+        <span class="h-1.5 w-1.5 rounded-full" :class="meta.dot" />
         {{ meta.label }}
     </span>
 </template>

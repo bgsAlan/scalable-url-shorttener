@@ -2,7 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
     ApiError,
+    listDomainsApi,
     updateShortUrlApi,
+    type CustomDomainItem,
     type RedirectCode,
     type ShortUrlItem,
     type UpdateShortUrlPayload,
@@ -11,6 +13,7 @@ import {
     DEFAULT_REDIRECT_CODE,
     MAX_ALIAS_LENGTH,
     REDIRECT_CODE_OPTIONS,
+    parseTagsInput,
     toDatetimeLocalValue,
     validateAliasFormat,
     validateExpirationInput,
@@ -35,6 +38,13 @@ const customAlias = ref(props.link.code)
 const redirectCode = ref<RedirectCode>(props.link.redirectCode || DEFAULT_REDIRECT_CODE)
 const expirationInput = ref(toDatetimeLocalValue(props.link.expiresAt))
 const clearExpiration = ref(false)
+const tagsInput = ref((props.link.tags ?? []).map((t) => t.name).join(', '))
+const domainId = ref(props.link.domainId ?? '')
+const domains = ref<CustomDomainItem[]>([])
+
+const verifiedDomains = computed(() =>
+    domains.value.filter((d) => d.status === 'verified'),
+)
 
 const passwordMode = ref<PasswordMode>('keep')
 const newPassword = ref('')
@@ -57,7 +67,10 @@ const hasChanges = computed(() => {
             ? Boolean(props.link.expiresAt)
             : expirationInput.value.trim() !== initialExpirationLocal.value
     const pwChanged = passwordMode.value === 'set' || passwordMode.value === 'remove'
-    return urlChanged || aliasChanged || redirectChanged || expChanged || pwChanged
+    const initialTags = (props.link.tags ?? []).map((t) => t.name).join(', ')
+    const tagsChanged = tagsInput.value.trim() !== initialTags.trim()
+    const domainChanged = domainId.value !== (props.link.domainId ?? '')
+    return urlChanged || aliasChanged || redirectChanged || expChanged || pwChanged || tagsChanged || domainChanged
 })
 
 function resetFromProp(item: ShortUrlItem) {
@@ -66,6 +79,8 @@ function resetFromProp(item: ShortUrlItem) {
     redirectCode.value = item.redirectCode || DEFAULT_REDIRECT_CODE
     expirationInput.value = toDatetimeLocalValue(item.expiresAt)
     clearExpiration.value = false
+    tagsInput.value = (item.tags ?? []).map((t) => t.name).join(', ')
+    domainId.value = item.domainId ?? ''
     passwordMode.value = 'keep'
     newPassword.value = ''
     showNewPassword.value = false
@@ -158,6 +173,15 @@ async function handleSubmit() {
         }
     }
 
+    const initialTags = (props.link.tags ?? []).map((t) => t.name).join(', ')
+    if (tagsInput.value.trim() !== initialTags.trim()) {
+        payload.tags = parseTagsInput(tagsInput.value)
+    }
+
+    if (domainId.value !== (props.link.domainId ?? '')) {
+        payload.domainId = domainId.value || null
+    }
+
     if (Object.keys(errors).length > 0) {
         fieldErrors.value = errors
         formError.value =
@@ -208,6 +232,13 @@ watch(expirationInput, (val) => {
 
 onMounted(() => {
     window.addEventListener('keydown', handleKeydown)
+    void listDomainsApi()
+        .then((res) => {
+            domains.value = res.domains
+        })
+        .catch(() => {
+            domains.value = []
+        })
 })
 
 onBeforeUnmount(() => {
@@ -442,6 +473,52 @@ onBeforeUnmount(() => {
                     <p v-if="fieldErrors.password" class="form-error-text">
                         {{ fieldErrors.password }}
                     </p>
+                </div>
+
+                <!-- Tags & Custom Domain -->
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                        <label for="edit-tags" class="form-label text-xs">
+                            Tag (pisahkan dengan koma)
+                        </label>
+                        <input
+                            id="edit-tags"
+                            v-model="tagsInput"
+                            type="text"
+                            placeholder="promo, marketing"
+                            class="form-input text-xs"
+                            :class="fieldErrors.tags ? 'form-input-error' : ''"
+                            @input="clearFeedback"
+                        />
+                        <p v-if="fieldErrors.tags" class="form-error-text">
+                            {{ fieldErrors.tags }}
+                        </p>
+                    </div>
+
+                    <div>
+                        <label for="edit-domain" class="form-label text-xs">
+                            Custom Domain
+                        </label>
+                        <select
+                            id="edit-domain"
+                            v-model="domainId"
+                            class="form-input text-xs"
+                            :class="fieldErrors.domainId ? 'form-input-error' : ''"
+                            @change="clearFeedback"
+                        >
+                            <option value="">Domain Default</option>
+                            <option
+                                v-for="dom in verifiedDomains"
+                                :key="dom.id"
+                                :value="dom.id"
+                            >
+                                {{ dom.domain }}
+                            </option>
+                        </select>
+                        <p v-if="fieldErrors.domainId" class="form-error-text">
+                            {{ fieldErrors.domainId }}
+                        </p>
+                    </div>
                 </div>
             </div>
 

@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"scalable-url-shortener/backend/internal/access"
+	"scalable-url-shortener/backend/internal/analytics"
 	"scalable-url-shortener/backend/internal/auth"
 	"scalable-url-shortener/backend/internal/config"
 	"scalable-url-shortener/backend/internal/database"
+	"scalable-url-shortener/backend/internal/domain"
 	"scalable-url-shortener/backend/internal/httpx"
 	"scalable-url-shortener/backend/internal/profile"
 	"scalable-url-shortener/backend/internal/shortener"
@@ -105,6 +107,36 @@ func main() {
 		}
 	}
 	shortenerService.SetSelfHosts(selfHosts...)
+	domainRepo := domain.NewPostgresRepository(pool)
+	domainService := domain.NewService(domainRepo)
+	domainService.SetReservedHosts(selfHosts...)
+	domainHandler := domain.NewHandler(domainService, logger)
+
+	shortenerService.SetDomainResolver(domainService)
+	shortenerService.SetPublicBaseURL(cfg.PublicBaseURL)
+
+	analyticsRepo := analytics.NewPostgresRepository(pool)
+	analyticsHub := analytics.NewHub()
+	analyticsService := analytics.NewService(analyticsRepo, analyticsHub)
+	analyticsService.SetLinkLookup(func(lookupCtx context.Context, linkID string) (analytics.LinkInfo, error) {
+		item, err := shortenerRepo.FindByID(lookupCtx, linkID)
+		if err != nil {
+			if errors.Is(err, shortener.ErrNotFound) {
+				return analytics.LinkInfo{}, analytics.ErrLinkNotFound
+			}
+			return analytics.LinkInfo{}, err
+		}
+		return analytics.LinkInfo{
+			ID:          item.ID,
+			UserID:      item.UserID,
+			Code:        item.Code,
+			OriginalURL: item.OriginalURL,
+			Domain:      item.Domain,
+		}, nil
+	})
+	shortenerService.SetClickRecorder(clickRecorderAdapter{svc: analyticsService, logger: logger})
+	analyticsHandler := analytics.NewHandler(analyticsService, logger)
+
 	shortenerHandler := shortener.NewHandler(shortenerService, logger)
 
 	requireAuth := auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleUser, auth.RoleAdmin)
@@ -236,6 +268,79 @@ func main() {
 		requireAuth(http.HandlerFunc(shortenerHandler.Delete)),
 	)
 	mux.HandleFunc("GET /s/{code}", shortenerHandler.Redirect)
+	mux.HandleFunc("POST /s/{code}", shortenerHandler.UnlockFormSubmit)
+
+	mux.Handle(
+		"POST /api/urls/bulk",
+		requireAuth(http.HandlerFunc(shortenerHandler.BulkCreate)),
+	)
+	mux.Handle(
+		"GET /api/urls/qr/{code}",
+		optionalAuth(http.HandlerFunc(shortenerHandler.QRByCode)),
+	)
+	mux.Handle(
+		"GET /api/urls/qr/id/{id}",
+		requireAuth(http.HandlerFunc(shortenerHandler.QRByID)),
+	)
+	mux.Handle(
+		"PUT /api/urls/{id}/tags",
+		requireAuth(http.HandlerFunc(shortenerHandler.UpdateLinkTags)),
+	)
+
+	mux.Handle(
+		"GET /api/tags",
+		requireAuth(http.HandlerFunc(shortenerHandler.ListTags)),
+	)
+	mux.Handle(
+		"POST /api/tags",
+		requireAuth(http.HandlerFunc(shortenerHandler.CreateTag)),
+	)
+	mux.Handle(
+		"DELETE /api/tags/{id}",
+		requireAuth(http.HandlerFunc(shortenerHandler.DeleteTag)),
+	)
+
+	mux.Handle(
+		"POST /api/domains",
+		requireAuth(http.HandlerFunc(domainHandler.Create)),
+	)
+	mux.Handle(
+		"GET /api/domains",
+		requireAuth(http.HandlerFunc(domainHandler.List)),
+	)
+	mux.Handle(
+		"GET /api/domains/{id}",
+		requireAuth(http.HandlerFunc(domainHandler.GetByID)),
+	)
+	mux.Handle(
+		"POST /api/domains/{id}/verify",
+		requireAuth(http.HandlerFunc(domainHandler.Verify)),
+	)
+	mux.Handle(
+		"DELETE /api/domains/{id}",
+		requireAuth(http.HandlerFunc(domainHandler.Delete)),
+	)
+
+	mux.Handle(
+		"GET /api/analytics/overview",
+		requireAuth(http.HandlerFunc(analyticsHandler.Overview)),
+	)
+	mux.Handle(
+		"GET /api/analytics/links/{id}",
+		requireAuth(http.HandlerFunc(analyticsHandler.LinkDetail)),
+	)
+	mux.Handle(
+		"GET /api/analytics/live",
+		requireAuth(http.HandlerFunc(analyticsHandler.LiveSnapshot)),
+	)
+	mux.Handle(
+		"GET /api/analytics/stream",
+		requireAuth(http.HandlerFunc(analyticsHandler.Stream)),
+	)
+	mux.Handle(
+		"GET /api/analytics/export",
+		requireAuth(http.HandlerFunc(analyticsHandler.ExportCSV)),
+	)
 
 	handler := httpx.Recover(logger)(
 		httpx.RequestLogger(logger)(
@@ -270,4 +375,28 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("server stopped")
+}
+
+type clickRecorderAdapter struct {
+	svc    *analytics.Service
+	logger *slog.Logger
+}
+
+func (a clickRecorderAdapter) RecordClick(ctx context.Context, meta shortener.ClickMeta) {
+	if _, err := a.svc.RecordClick(ctx, analytics.RecordInput{
+		ShortURLID:     meta.ShortURLID,
+		OwnerID:        meta.OwnerID,
+		Code:           meta.Code,
+		DestinationURL: meta.DestinationURL,
+		RedirectStatus: meta.RedirectStatus,
+		ClientIP:       meta.ClientIP,
+		UserAgent:      meta.UserAgent,
+		Referrer:       meta.Referrer,
+		RawQuery:       meta.RawQuery,
+		CountryHeader:  meta.CountryHeader,
+		CityHeader:     meta.CityHeader,
+		ClickedAt:      meta.ClickedAt,
+	}); err != nil {
+		a.logger.Warn("failed to record click analytics", "code", meta.Code, "error", err)
+	}
 }

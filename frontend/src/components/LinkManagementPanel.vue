@@ -5,12 +5,16 @@ import {
     activateShortUrlApi,
     deactivateShortUrlApi,
     deleteShortUrlApi,
+    listDomainsApi,
     listShortUrlsApi,
+    listTagsApi,
     validateLinkStatusByIdApi,
+    type CustomDomainItem,
     type LinkHealthFilter,
     type LinkSortBy,
     type LinkSortDir,
     type LinkStateFilter,
+    type LinkTag,
     type PaginationMeta,
     type RedirectCode,
     type ShortCodeMode,
@@ -27,6 +31,8 @@ import {
 import LinkDetailModal from './LinkDetailModal.vue'
 import LinkEditModal from './LinkEditModal.vue'
 import LinkStatusBadge from './LinkStatusBadge.vue'
+import QrCodeModal from './QrCodeModal.vue'
+import TagManagerModal from './TagManagerModal.vue'
 
 const props = defineProps<{
     currentUser: User
@@ -37,6 +43,7 @@ const emit = defineEmits<{
     success: [message: string]
     'clear-status': []
     'go-shortener': []
+    'open-analytics': [linkId: string]
 }>()
 
 const isAdmin = computed(() => props.currentUser.role === 'admin')
@@ -72,6 +79,10 @@ const modeFilter = ref<'' | ShortCodeMode>('')
 const statusFilter = ref<LinkStateFilter>('')
 const linkStatusFilter = ref<LinkHealthFilter>('')
 const redirectCodeFilter = ref<'' | RedirectCode>('')
+const tagFilter = ref('')
+const domainFilter = ref('')
+const availableTags = ref<LinkTag[]>([])
+const availableDomains = ref<CustomDomainItem[]>([])
 const sortBy = ref<LinkSortBy>('created_at')
 const sortDir = ref<LinkSortDir>('desc')
 const page = ref(1)
@@ -81,6 +92,8 @@ const pageSize = ref(20)
 const copiedId = ref<string | null>(null)
 const selectedDetailId = ref<string | null>(null)
 const editingLink = ref<ShortUrlItem | null>(null)
+const qrTarget = ref<{ code: string; linkId?: string; domain?: string } | null>(null)
+const showTagManager = ref(false)
 const validatingId = ref<string | null>(null)
 const togglingActiveId = ref<string | null>(null)
 const confirmDeleteId = ref<string | null>(null)
@@ -96,6 +109,8 @@ const hasActiveFilters = computed(() =>
             statusFilter.value ||
             linkStatusFilter.value ||
             redirectCodeFilter.value ||
+            tagFilter.value ||
+            domainFilter.value ||
             sortBy.value !== 'created_at' ||
             sortDir.value !== 'desc',
     ),
@@ -147,6 +162,8 @@ async function loadLinks() {
             status: statusFilter.value,
             linkStatus: linkStatusFilter.value,
             redirectCode: redirectCodeFilter.value,
+            tag: tagFilter.value,
+            domainId: domainFilter.value,
             sortBy: sortBy.value,
             sortDir: sortDir.value,
             page: page.value,
@@ -195,6 +212,8 @@ function resetFilters() {
     statusFilter.value = ''
     linkStatusFilter.value = ''
     redirectCodeFilter.value = ''
+    tagFilter.value = ''
+    domainFilter.value = ''
     sortBy.value = 'created_at'
     sortDir.value = 'desc'
     page.value = 1
@@ -227,7 +246,7 @@ function goToPage(nextPage: number) {
 }
 
 async function copyShortUrl(item: ShortUrlItem) {
-    const fullUrl = buildShortUrl(item.code)
+    const fullUrl = buildShortUrl(item.code, item.domain)
     try {
         await navigator.clipboard.writeText(fullUrl)
         copiedId.value = item.id
@@ -278,6 +297,37 @@ function handleDetailUpdated(updated: ShortUrlItem) {
 function handleOpenEditFromDetail(item: ShortUrlItem) {
     selectedDetailId.value = null
     editingLink.value = item
+}
+
+function handleOpenQrFromDetail(item: ShortUrlItem) {
+    selectedDetailId.value = null
+    qrTarget.value = { code: item.code, linkId: item.id, domain: item.domain }
+}
+
+function handleOpenAnalyticsFromDetail(item: ShortUrlItem) {
+    selectedDetailId.value = null
+    emit('open-analytics', item.id)
+}
+
+function handleTagsChanged(tags: LinkTag[]) {
+    availableTags.value = tags
+    if (tagFilter.value && !tags.some((t) => t.slug === tagFilter.value)) {
+        tagFilter.value = ''
+    }
+    void loadLinks()
+}
+
+async function loadFilterOptions() {
+    try {
+        const [tagRes, domRes] = await Promise.all([
+            listTagsApi(),
+            listDomainsApi(),
+        ])
+        availableTags.value = tagRes.tags
+        availableDomains.value = domRes.domains
+    } catch {
+        // Biarkan daftar filter kosong jika endpoint sementara tidak tersedia
+    }
 }
 
 function handleLinkEdited(updated: ShortUrlItem) {
@@ -336,7 +386,7 @@ watch(searchQuery, () => {
 })
 
 watch(
-    [modeFilter, statusFilter, linkStatusFilter, redirectCodeFilter, sortBy, sortDir, pageSize],
+    [modeFilter, statusFilter, linkStatusFilter, redirectCodeFilter, tagFilter, domainFilter, sortBy, sortDir, pageSize],
     () => {
         page.value = 1
         void loadLinks()
@@ -356,6 +406,7 @@ watch(
 
 onMounted(() => {
     void loadLinks()
+    void loadFilterOptions()
 })
 
 onBeforeUnmount(() => {
@@ -571,6 +622,48 @@ onBeforeUnmount(() => {
                         <option :value="307">307 Sementara</option>
                     </select>
                 </div>
+                <div class="min-w-36 flex-1 sm:flex-none">
+                    <label for="links-tag-filter" class="sr-only">Filter tag</label>
+                    <select
+                        id="links-tag-filter"
+                        v-model="tagFilter"
+                        class="form-input bg-surface py-1.5 text-xs"
+                    >
+                        <option value="">Semua Tag</option>
+                        <option
+                            v-for="tag in availableTags"
+                            :key="tag.id"
+                            :value="tag.slug"
+                        >
+                            #{{ tag.name }}
+                        </option>
+                    </select>
+                </div>
+                <div class="min-w-40 flex-1 sm:flex-none">
+                    <label for="links-domain-filter" class="sr-only">Filter domain</label>
+                    <select
+                        id="links-domain-filter"
+                        v-model="domainFilter"
+                        class="form-input bg-surface py-1.5 text-xs"
+                    >
+                        <option value="">Semua Domain</option>
+                        <option value="default">Domain Default</option>
+                        <option
+                            v-for="dom in availableDomains"
+                            :key="dom.id"
+                            :value="dom.id"
+                        >
+                            {{ dom.domain }}
+                        </option>
+                    </select>
+                </div>
+                <button
+                    type="button"
+                    class="cursor-pointer rounded-lg border border-slate-300 bg-surface px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100"
+                    @click="showTagManager = true"
+                >
+                    Kelola Tag
+                </button>
 
                 <button
                     v-if="hasActiveFilters"
@@ -643,12 +736,12 @@ onBeforeUnmount(() => {
                         <td class="px-4 py-3 whitespace-nowrap">
                             <div class="flex items-center gap-1.5">
                                 <a
-                                    :href="buildShortUrl(item.code)"
+                                    :href="buildShortUrl(item.code, item.domain)"
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     class="font-mono text-xs font-semibold text-primary hover:underline"
                                 >
-                                    /s/{{ item.code }}
+                                    {{ item.domain ? `${item.domain}/s/${item.code}` : `/s/${item.code}` }}
                                 </a>
                                 <button
                                     type="button"
@@ -695,6 +788,17 @@ onBeforeUnmount(() => {
                             <p class="mt-1 text-[11px] text-slate-400">
                                 Dibuat {{ formatCreatedDate(item.createdAt) }}
                             </p>
+                            <div v-if="item.tags?.length" class="mt-1.5 flex flex-wrap gap-1">
+                                <button
+                                    v-for="tag in item.tags"
+                                    :key="tag.id"
+                                    type="button"
+                                    class="cursor-pointer rounded-full border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 hover:bg-violet-100"
+                                    @click="tagFilter = tag.slug"
+                                >
+                                    #{{ tag.name }}
+                                </button>
+                            </div>
                         </td>
 
                         <td v-if="showOwnerColumn" class="px-4 py-3 whitespace-nowrap">
@@ -798,6 +902,20 @@ onBeforeUnmount(() => {
                                 </button>
                                 <button
                                     type="button"
+                                    class="cursor-pointer text-xs font-medium text-emerald-700 hover:underline"
+                                    @click="emit('open-analytics', item.id)"
+                                >
+                                    Stat
+                                </button>
+                                <button
+                                    type="button"
+                                    class="cursor-pointer text-xs font-medium text-indigo-700 hover:underline"
+                                    @click="qrTarget = { code: item.code, linkId: item.id, domain: item.domain }"
+                                >
+                                    QR
+                                </button>
+                                <button
+                                    type="button"
                                     class="cursor-pointer text-xs font-medium text-slate-700 hover:text-primary hover:underline"
                                     @click="editingLink = item"
                                 >
@@ -890,6 +1008,8 @@ onBeforeUnmount(() => {
             :link-id="selectedDetailId"
             @close="selectedDetailId = null"
             @edit="handleOpenEditFromDetail"
+            @qr="handleOpenQrFromDetail"
+            @analytics="handleOpenAnalyticsFromDetail"
             @updated="handleDetailUpdated"
             @error="(msg) => emit('error', msg)"
             @success="(msg) => emit('success', msg)"
@@ -902,6 +1022,22 @@ onBeforeUnmount(() => {
             @close="editingLink = null"
             @updated="handleLinkEdited"
             @success="(msg) => emit('success', msg)"
+        />
+
+        <!-- Modal QR Code -->
+        <QrCodeModal
+            v-if="qrTarget"
+            :code="qrTarget.code"
+            :link-id="qrTarget.linkId"
+            :domain="qrTarget.domain"
+            @close="qrTarget = null"
+        />
+
+        <!-- Modal Kelola Tag -->
+        <TagManagerModal
+            v-if="showTagManager"
+            @close="showTagManager = false"
+            @changed="handleTagsChanged"
         />
     </div>
 </template>

@@ -15,7 +15,9 @@ import (
 type Repository interface {
 	Create(ctx context.Context, item ShortURL) (ShortURL, error)
 	ExistsByCode(ctx context.Context, code string) (bool, error)
+	ExistsByCodeInDomain(ctx context.Context, code string, domainID string) (bool, error)
 	FindByCode(ctx context.Context, code string) (ShortURL, error)
+	FindByCodeInDomain(ctx context.Context, code string, domainID string) (ShortURL, error)
 	FindByID(ctx context.Context, id string) (ShortURL, error)
 	FindByIDWithOwner(ctx context.Context, id string) (ShortURL, error)
 	List(ctx context.Context, filter ListFilter) ([]ShortURL, URLSummary, error)
@@ -23,7 +25,9 @@ type Repository interface {
 	SetActive(ctx context.Context, id string, isActive bool) (ShortURL, error)
 	DeleteByID(ctx context.Context, id string) error
 	ResolveAndIncrementClicks(ctx context.Context, code string) (ShortURL, error)
+	ResolveAndIncrementClicksInDomain(ctx context.Context, code string, domainID string) (ShortURL, error)
 	IncrementClicksIfNotExpired(ctx context.Context, code string) (ShortURL, error)
+	IncrementClicksIfNotExpiredInDomain(ctx context.Context, code string, domainID string) (ShortURL, error)
 	UpdateLinkStatus(ctx context.Context, id string, status LinkStatusUpdate) (ShortURL, error)
 	UpdateExpiration(ctx context.Context, id string, expiresAt *time.Time) (ShortURL, error)
 	UpdatePassword(ctx context.Context, id string, passwordHash *string) (ShortURL, error)
@@ -32,6 +36,12 @@ type Repository interface {
 	GetGuestUsage(ctx context.Context, guestKey string) (int, error)
 	ConsumeGuestQuota(ctx context.Context, guestKey string, limit int) (int, error)
 	ReleaseGuestQuota(ctx context.Context, guestKey string) error
+	ListTagsByUser(ctx context.Context, userID string) ([]Tag, error)
+	CreateTag(ctx context.Context, userID, name, slug string) (Tag, error)
+	FindTagByID(ctx context.Context, tagID string) (Tag, error)
+	DeleteTagByID(ctx context.Context, tagID string) error
+	SetTagsForLink(ctx context.Context, userID, linkID string, tags []Tag) ([]Tag, error)
+	GetTagsForLinks(ctx context.Context, linkIDs []string) (map[string][]Tag, error)
 }
 
 type PostgresRepository struct {
@@ -42,9 +52,11 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
 }
 
-const shortURLSelectColumns = `id, user_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, is_active, password_hash, redirect_code, last_accessed_at, created_at, updated_at`
+const shortURLSelectColumns = `id, user_id, domain_id, code, original_url, normalized_url, mode, collision_retries, clicks, last_link_status, last_http_status, last_checked_at, last_status_error, last_response_time_ms, expires_at, is_active, password_hash, redirect_code, last_accessed_at, created_at, updated_at`
 
-const shortURLSelectColumnsWithOwner = `s.id, s.user_id, s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at, u.id, u.username, u.email, u.first_name, u.last_name`
+const shortURLSelectColumnsWithOwner = `s.id, s.user_id, s.domain_id, COALESCE(d.domain, ''), s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at, u.id, u.username, u.email, u.first_name, u.last_name`
+
+const shortURLSelectColumnsWithDomain = `s.id, s.user_id, s.domain_id, COALESCE(d.domain, ''), s.code, s.original_url, s.normalized_url, s.mode, s.collision_retries, s.clicks, s.last_link_status, s.last_http_status, s.last_checked_at, s.last_status_error, s.last_response_time_ms, s.expires_at, s.is_active, s.password_hash, s.redirect_code, s.last_accessed_at, s.created_at, s.updated_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -56,6 +68,46 @@ func scanShortURL(scanner rowScanner) (ShortURL, error) {
 	err := scanner.Scan(
 		&item.ID,
 		&item.UserID,
+		&item.DomainID,
+		&item.Code,
+		&item.OriginalURL,
+		&item.NormalizedURL,
+		&item.Mode,
+		&item.CollisionRetries,
+		&item.Clicks,
+		&lastStatus,
+		&item.LastHTTPStatus,
+		&item.LastCheckedAt,
+		&item.LastStatusError,
+		&item.LastResponseTimeMs,
+		&item.ExpiresAt,
+		&item.IsActive,
+		&item.PasswordHash,
+		&item.RedirectCode,
+		&item.LastAccessedAt,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	item.HasPassword = item.PasswordHash != nil && *item.PasswordHash != ""
+	item.IsExpired = IsExpired(item.ExpiresAt, time.Now().UTC())
+	if lastStatus != nil {
+		status := LinkStatus(*lastStatus)
+		item.LastLinkStatus = &status
+	}
+	return item, nil
+}
+
+func scanShortURLWithDomain(scanner rowScanner) (ShortURL, error) {
+	var item ShortURL
+	var lastStatus *string
+	err := scanner.Scan(
+		&item.ID,
+		&item.UserID,
+		&item.DomainID,
+		&item.Domain,
 		&item.Code,
 		&item.OriginalURL,
 		&item.NormalizedURL,
@@ -100,6 +152,8 @@ func scanShortURLWithOwner(scanner rowScanner, now time.Time) (ShortURL, error) 
 	err := scanner.Scan(
 		&item.ID,
 		&item.UserID,
+		&item.DomainID,
+		&item.Domain,
 		&item.Code,
 		&item.OriginalURL,
 		&item.NormalizedURL,
@@ -182,15 +236,16 @@ func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortUR
 	}
 	const query = `
 		INSERT INTO short_urls (
-			user_id, code, original_url, normalized_url, mode, collision_retries, expires_at, password_hash, redirect_code
+			user_id, domain_id, code, original_url, normalized_url, mode, collision_retries, expires_at, password_hash, redirect_code
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING ` + shortURLSelectColumns
 
 	created, err := scanShortURL(r.pool.QueryRow(
 		ctx,
 		query,
 		item.UserID,
+		item.DomainID,
 		item.Code,
 		item.OriginalURL,
 		item.NormalizedURL,
@@ -212,23 +267,58 @@ func (r *PostgresRepository) Create(ctx context.Context, item ShortURL) (ShortUR
 }
 
 func (r *PostgresRepository) ExistsByCode(ctx context.Context, code string) (bool, error) {
-	const query = `SELECT EXISTS (SELECT 1 FROM short_urls WHERE LOWER(code) = LOWER($1))`
+	return r.ExistsByCodeInDomain(ctx, code, "")
+}
+
+func (r *PostgresRepository) ExistsByCodeInDomain(ctx context.Context, code string, domainID string) (bool, error) {
+	trimmedDomain := strings.TrimSpace(domainID)
 	var exists bool
-	if err := r.pool.QueryRow(ctx, query, strings.TrimSpace(code)).Scan(&exists); err != nil {
+	var err error
+	if trimmedDomain == "" {
+		err = r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM short_urls WHERE LOWER(code) = LOWER($1) AND domain_id IS NULL)`, strings.TrimSpace(code)).Scan(&exists)
+	} else {
+		err = r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM short_urls WHERE LOWER(code) = LOWER($1) AND domain_id = $2)`, strings.TrimSpace(code), trimmedDomain).Scan(&exists)
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "22P02" {
+			return false, nil
+		}
 		return false, fmt.Errorf("check code exists: %w", err)
 	}
 	return exists, nil
 }
 
 func (r *PostgresRepository) FindByCode(ctx context.Context, code string) (ShortURL, error) {
-	const query = `
-		SELECT ` + shortURLSelectColumns + `
-		FROM short_urls
-		WHERE LOWER(code) = LOWER($1)
-	`
-	item, err := scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+	return r.FindByCodeInDomain(ctx, code, "")
+}
+
+func (r *PostgresRepository) FindByCodeInDomain(ctx context.Context, code string, domainID string) (ShortURL, error) {
+	trimmedDomain := strings.TrimSpace(domainID)
+	var (
+		item ShortURL
+		err  error
+	)
+	if trimmedDomain == "" {
+		const query = `
+			SELECT ` + shortURLSelectColumnsWithDomain + `
+			FROM short_urls s
+			LEFT JOIN custom_domains d ON d.id = s.domain_id
+			WHERE LOWER(s.code) = LOWER($1) AND s.domain_id IS NULL
+		`
+		item, err = scanShortURLWithDomain(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+	} else {
+		const query = `
+			SELECT ` + shortURLSelectColumnsWithDomain + `
+			FROM short_urls s
+			LEFT JOIN custom_domains d ON d.id = s.domain_id
+			WHERE LOWER(s.code) = LOWER($1) AND s.domain_id = $2
+		`
+		item, err = scanShortURLWithDomain(r.pool.QueryRow(ctx, query, strings.TrimSpace(code), trimmedDomain))
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("find short url by code: %w", err)
@@ -238,11 +328,12 @@ func (r *PostgresRepository) FindByCode(ctx context.Context, code string) (Short
 
 func (r *PostgresRepository) FindByID(ctx context.Context, id string) (ShortURL, error) {
 	const query = `
-		SELECT ` + shortURLSelectColumns + `
-		FROM short_urls
-		WHERE id = $1
+		SELECT ` + shortURLSelectColumnsWithDomain + `
+		FROM short_urls s
+		LEFT JOIN custom_domains d ON d.id = s.domain_id
+		WHERE s.id = $1
 	`
-	item, err := scanShortURL(r.pool.QueryRow(ctx, query, id))
+	item, err := scanShortURLWithDomain(r.pool.QueryRow(ctx, query, id))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
@@ -258,6 +349,7 @@ func (r *PostgresRepository) FindByIDWithOwner(ctx context.Context, id string) (
 		SELECT ` + shortURLSelectColumnsWithOwner + `
 		FROM short_urls s
 		LEFT JOIN users u ON u.id = s.user_id
+		LEFT JOIN custom_domains d ON d.id = s.domain_id
 		WHERE s.id = $1
 	`
 	item, err := scanShortURLWithOwner(r.pool.QueryRow(ctx, query, id), time.Now().UTC())
@@ -267,6 +359,10 @@ func (r *PostgresRepository) FindByIDWithOwner(ctx context.Context, id string) (
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("find short url by id with owner: %w", err)
+	}
+	tagsMap, err := r.GetTagsForLinks(ctx, []string{item.ID})
+	if err == nil {
+		item.Tags = tagsMap[item.ID]
 	}
 	return item, nil
 }
@@ -333,6 +429,23 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 		conditions = append(conditions, fmt.Sprintf("s.redirect_code = $%d", len(args)))
 	}
 
+	if tagFilter := strings.ToLower(strings.TrimSpace(filter.Tag)); tagFilter != "" {
+		args = append(args, tagFilter)
+		conditions = append(conditions, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM short_url_tags st JOIN tags t ON t.id = st.tag_id WHERE st.short_url_id = s.id AND LOWER(t.slug) = $%d)",
+			len(args),
+		))
+	}
+
+	if domainFilter := strings.TrimSpace(filter.DomainID); domainFilter != "" {
+		if strings.EqualFold(domainFilter, "default") {
+			conditions = append(conditions, "s.domain_id IS NULL")
+		} else {
+			args = append(args, domainFilter)
+			conditions = append(conditions, fmt.Sprintf("s.domain_id = $%d", len(args)))
+		}
+	}
+
 	whereClause := ""
 	if len(conditions) > 0 {
 		whereClause = " WHERE " + strings.Join(conditions, " AND ")
@@ -342,10 +455,15 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 		SELECT COUNT(*)::int
 		FROM short_urls s
 		LEFT JOIN users u ON u.id = s.user_id
+		LEFT JOIN custom_domains d ON d.id = s.domain_id
 	` + whereClause
 
 	var filteredCount int
 	if err := r.pool.QueryRow(ctx, countQuery, args...).Scan(&filteredCount); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "22P02" {
+			return []ShortURL{}, URLSummary{}, nil
+		}
 		return nil, URLSummary{}, fmt.Errorf("count filtered short urls: %w", err)
 	}
 
@@ -367,6 +485,7 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 		SELECT ` + shortURLSelectColumnsWithOwner + `
 		FROM short_urls s
 		LEFT JOIN users u ON u.id = s.user_id
+		LEFT JOIN custom_domains d ON d.id = s.domain_id
 	` + whereClause + ` ORDER BY ` + buildListOrderBy(filter.SortBy, filter.SortDir) + fmt.Sprintf(" LIMIT $%d OFFSET $%d", limitIdx, offsetIdx)
 
 	rows, err := r.pool.Query(ctx, listQuery, listArgs...)
@@ -377,15 +496,27 @@ func (r *PostgresRepository) List(ctx context.Context, filter ListFilter) ([]Sho
 
 	now := time.Now().UTC()
 	urls := make([]ShortURL, 0)
+	linkIDs := make([]string, 0)
 	for rows.Next() {
 		item, err := scanShortURLWithOwner(rows, now)
 		if err != nil {
 			return nil, URLSummary{}, fmt.Errorf("scan short url: %w", err)
 		}
 		urls = append(urls, item)
+		linkIDs = append(linkIDs, item.ID)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, URLSummary{}, fmt.Errorf("iterate short urls: %w", err)
+	}
+
+	if len(linkIDs) > 0 {
+		if tagsMap, err := r.GetTagsForLinks(ctx, linkIDs); err == nil {
+			for i := range urls {
+				if tags, ok := tagsMap[urls[i].ID]; ok {
+					urls[i].Tags = tags
+				}
+			}
+		}
 	}
 
 	// Summary reflects the user's scope (independent of search/filters)
@@ -453,6 +584,10 @@ func (r *PostgresRepository) Update(ctx context.Context, id string, params LinkU
 		args = append(args, params.RedirectCode)
 		setClauses = append(setClauses, fmt.Sprintf("redirect_code = $%d", len(args)))
 	}
+	if params.UpdateDomain {
+		args = append(args, params.DomainID)
+		setClauses = append(setClauses, fmt.Sprintf("domain_id = $%d", len(args)))
+	}
 
 	query := `
 		UPDATE short_urls
@@ -509,20 +644,45 @@ func (r *PostgresRepository) DeleteByID(ctx context.Context, id string) error {
 }
 
 func (r *PostgresRepository) ResolveAndIncrementClicks(ctx context.Context, code string) (ShortURL, error) {
-	const query = `
-		UPDATE short_urls
-		SET clicks = clicks + 1,
-			updated_at = NOW(),
-			last_accessed_at = NOW()
-		WHERE LOWER(code) = LOWER($1)
-			AND is_active = TRUE
-			AND (expires_at IS NULL OR expires_at > NOW())
-			AND password_hash IS NULL
-		RETURNING ` + shortURLSelectColumns
+	return r.ResolveAndIncrementClicksInDomain(ctx, code, "")
+}
 
-	item, err := scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+func (r *PostgresRepository) ResolveAndIncrementClicksInDomain(ctx context.Context, code string, domainID string) (ShortURL, error) {
+	trimmedDomain := strings.TrimSpace(domainID)
+	var (
+		item ShortURL
+		err  error
+	)
+	if trimmedDomain == "" {
+		const query = `
+			UPDATE short_urls
+			SET clicks = clicks + 1,
+				updated_at = NOW(),
+				last_accessed_at = NOW()
+			WHERE LOWER(code) = LOWER($1)
+				AND domain_id IS NULL
+				AND is_active = TRUE
+				AND (expires_at IS NULL OR expires_at > NOW())
+				AND password_hash IS NULL
+			RETURNING ` + shortURLSelectColumns
+		item, err = scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+	} else {
+		const query = `
+			UPDATE short_urls
+			SET clicks = clicks + 1,
+				updated_at = NOW(),
+				last_accessed_at = NOW()
+			WHERE LOWER(code) = LOWER($1)
+				AND domain_id = $2
+				AND is_active = TRUE
+				AND (expires_at IS NULL OR expires_at > NOW())
+				AND password_hash IS NULL
+			RETURNING ` + shortURLSelectColumns
+		item, err = scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code), trimmedDomain))
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("resolve short url: %w", err)
@@ -531,19 +691,43 @@ func (r *PostgresRepository) ResolveAndIncrementClicks(ctx context.Context, code
 }
 
 func (r *PostgresRepository) IncrementClicksIfNotExpired(ctx context.Context, code string) (ShortURL, error) {
-	const query = `
-		UPDATE short_urls
-		SET clicks = clicks + 1,
-			updated_at = NOW(),
-			last_accessed_at = NOW()
-		WHERE LOWER(code) = LOWER($1)
-			AND is_active = TRUE
-			AND (expires_at IS NULL OR expires_at > NOW())
-		RETURNING ` + shortURLSelectColumns
+	return r.IncrementClicksIfNotExpiredInDomain(ctx, code, "")
+}
 
-	item, err := scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+func (r *PostgresRepository) IncrementClicksIfNotExpiredInDomain(ctx context.Context, code string, domainID string) (ShortURL, error) {
+	trimmedDomain := strings.TrimSpace(domainID)
+	var (
+		item ShortURL
+		err  error
+	)
+	if trimmedDomain == "" {
+		const query = `
+			UPDATE short_urls
+			SET clicks = clicks + 1,
+				updated_at = NOW(),
+				last_accessed_at = NOW()
+			WHERE LOWER(code) = LOWER($1)
+				AND domain_id IS NULL
+				AND is_active = TRUE
+				AND (expires_at IS NULL OR expires_at > NOW())
+			RETURNING ` + shortURLSelectColumns
+		item, err = scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code)))
+	} else {
+		const query = `
+			UPDATE short_urls
+			SET clicks = clicks + 1,
+				updated_at = NOW(),
+				last_accessed_at = NOW()
+			WHERE LOWER(code) = LOWER($1)
+				AND domain_id = $2
+				AND is_active = TRUE
+				AND (expires_at IS NULL OR expires_at > NOW())
+			RETURNING ` + shortURLSelectColumns
+		item, err = scanShortURL(r.pool.QueryRow(ctx, query, strings.TrimSpace(code), trimmedDomain))
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
 			return ShortURL{}, ErrNotFound
 		}
 		return ShortURL{}, fmt.Errorf("increment unlocked short url clicks: %w", err)
@@ -707,4 +891,162 @@ func (r *PostgresRepository) ReleaseGuestQuota(ctx context.Context, guestKey str
 		return fmt.Errorf("release guest quota: %w", err)
 	}
 	return nil
+}
+
+func (r *PostgresRepository) ListTagsByUser(ctx context.Context, userID string) ([]Tag, error) {
+	const query = `
+		SELECT t.id, t.user_id, t.name, t.slug, COUNT(st.short_url_id)::int AS link_count, t.created_at, t.updated_at
+		FROM tags t
+		LEFT JOIN short_url_tags st ON st.tag_id = t.id
+		WHERE t.user_id = $1
+		GROUP BY t.id
+		ORDER BY LOWER(t.name) ASC, t.created_at ASC
+	`
+	rows, err := r.pool.Query(ctx, query, strings.TrimSpace(userID))
+	if err != nil {
+		return nil, fmt.Errorf("list tags by user: %w", err)
+	}
+	defer rows.Close()
+
+	tags := make([]Tag, 0)
+	for rows.Next() {
+		var t Tag
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Name, &t.Slug, &t.LinkCount, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan tag: %w", err)
+		}
+		tags = append(tags, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate tags: %w", err)
+	}
+	return tags, nil
+}
+
+func (r *PostgresRepository) CreateTag(ctx context.Context, userID, name, slug string) (Tag, error) {
+	const query = `
+		INSERT INTO tags (user_id, name, slug)
+		VALUES ($1, $2, LOWER($3))
+		RETURNING id, user_id, name, slug, created_at, updated_at
+	`
+	var t Tag
+	if err := r.pool.QueryRow(ctx, query, strings.TrimSpace(userID), name, slug).Scan(
+		&t.ID, &t.UserID, &t.Name, &t.Slug, &t.CreatedAt, &t.UpdatedAt,
+	); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return Tag{}, ErrTagTaken
+		}
+		return Tag{}, fmt.Errorf("insert tag: %w", err)
+	}
+	return t, nil
+}
+
+func (r *PostgresRepository) FindTagByID(ctx context.Context, tagID string) (Tag, error) {
+	const query = `SELECT id, user_id, name, slug, created_at, updated_at FROM tags WHERE id = $1`
+	var t Tag
+	if err := r.pool.QueryRow(ctx, query, strings.TrimSpace(tagID)).Scan(
+		&t.ID, &t.UserID, &t.Name, &t.Slug, &t.CreatedAt, &t.UpdatedAt,
+	); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
+			return Tag{}, ErrTagNotFound
+		}
+		return Tag{}, fmt.Errorf("find tag by id: %w", err)
+	}
+	return t, nil
+}
+
+func (r *PostgresRepository) DeleteTagByID(ctx context.Context, tagID string) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM tags WHERE id = $1`, strings.TrimSpace(tagID))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "22P02" {
+			return ErrTagNotFound
+		}
+		return fmt.Errorf("delete tag: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrTagNotFound
+	}
+	return nil
+}
+
+func (r *PostgresRepository) SetTagsForLink(ctx context.Context, userID, linkID string, tags []Tag) ([]Tag, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tag tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `DELETE FROM short_url_tags WHERE short_url_id = $1`, linkID); err != nil {
+		return nil, fmt.Errorf("clear link tags: %w", err)
+	}
+
+	persisted := make([]Tag, 0, len(tags))
+	const upsertTagSQL = `
+		INSERT INTO tags (user_id, name, slug)
+		VALUES ($1, $2, LOWER($3))
+		ON CONFLICT (user_id, LOWER(slug)) DO UPDATE
+		SET name = EXCLUDED.name,
+			updated_at = NOW()
+		RETURNING id, user_id, name, slug, created_at, updated_at
+	`
+	const linkTagSQL = `
+		INSERT INTO short_url_tags (short_url_id, tag_id)
+		VALUES ($1, $2)
+		ON CONFLICT DO NOTHING
+	`
+
+	for _, t := range tags {
+		var saved Tag
+		if err := tx.QueryRow(ctx, upsertTagSQL, userID, t.Name, t.Slug).Scan(
+			&saved.ID, &saved.UserID, &saved.Name, &saved.Slug, &saved.CreatedAt, &saved.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("upsert tag %q: %w", t.Name, err)
+		}
+		if _, err := tx.Exec(ctx, linkTagSQL, linkID, saved.ID); err != nil {
+			return nil, fmt.Errorf("attach tag %q: %w", saved.Name, err)
+		}
+		persisted = append(persisted, saved)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit tag tx: %w", err)
+	}
+	return persisted, nil
+}
+
+func (r *PostgresRepository) GetTagsForLinks(ctx context.Context, linkIDs []string) (map[string][]Tag, error) {
+	result := make(map[string][]Tag, len(linkIDs))
+	if len(linkIDs) == 0 {
+		return result, nil
+	}
+
+	const query = `
+		SELECT st.short_url_id, t.id, t.user_id, t.name, t.slug, t.created_at, t.updated_at
+		FROM short_url_tags st
+		JOIN tags t ON t.id = st.tag_id
+		WHERE st.short_url_id = ANY($1::uuid[])
+		ORDER BY LOWER(t.name) ASC
+	`
+	rows, err := r.pool.Query(ctx, query, linkIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get tags for links: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			linkID string
+			t      Tag
+		)
+		if err := rows.Scan(&linkID, &t.ID, &t.UserID, &t.Name, &t.Slug, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan link tag: %w", err)
+		}
+		result[linkID] = append(result[linkID], t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate link tags: %w", err)
+	}
+	return result, nil
 }

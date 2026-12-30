@@ -49,9 +49,39 @@ var (
 	}
 )
 
+// DomainResolver decouples shortener from internal/domain to avoid circular imports.
+type DomainResolver interface {
+	ValidateDomainForUser(ctx context.Context, actorID string, isAdmin bool, domainID string) (domain string, err error)
+	ResolveVerifiedDomainID(ctx context.Context, host string) (domainID string, domain string, found bool, err error)
+}
+
+// ClickMeta carries sanitized redirect metadata to the optional analytics recorder.
+type ClickMeta struct {
+	ShortURLID     string
+	OwnerID        *string
+	Code           string
+	DestinationURL string
+	RedirectStatus int
+	ClientIP       string
+	UserAgent      string
+	Referrer       string
+	RawQuery       string
+	CountryHeader  string
+	CityHeader     string
+	ClickedAt      time.Time
+}
+
+// ClickRecorder decouples shortener from internal/analytics.
+type ClickRecorder interface {
+	RecordClick(ctx context.Context, meta ClickMeta)
+}
+
 type Service struct {
 	repo            Repository
 	checker         LinkChecker
+	domainResolver  DomainResolver
+	clickRecorder   ClickRecorder
+	publicBaseURL   string
 	allowSimulation bool
 	selfHosts       map[string]struct{}
 }
@@ -60,6 +90,7 @@ func NewService(repo Repository, allowSimulation bool) *Service {
 	return &Service{
 		repo:            repo,
 		checker:         NewHTTPLinkChecker(DefaultStatusTimeout),
+		publicBaseURL:   "http://localhost:8080",
 		allowSimulation: allowSimulation,
 		selfHosts:       make(map[string]struct{}),
 	}
@@ -71,14 +102,89 @@ func (s *Service) SetLinkChecker(checker LinkChecker) {
 	}
 }
 
+func (s *Service) SetDomainResolver(resolver DomainResolver) {
+	s.domainResolver = resolver
+}
+
+func (s *Service) SetClickRecorder(recorder ClickRecorder) {
+	s.clickRecorder = recorder
+}
+
+// RecordClickAsync records a click event without blocking the HTTP redirect path.
+func (s *Service) RecordClickAsync(meta ClickMeta) {
+	if s.clickRecorder == nil || meta.ShortURLID == "" {
+		return
+	}
+	if meta.ClickedAt.IsZero() {
+		meta.ClickedAt = time.Now().UTC()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		s.clickRecorder.RecordClick(ctx, meta)
+	}()
+}
+
+func (s *Service) SetPublicBaseURL(raw string) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed != "" {
+		s.publicBaseURL = trimmed
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.Host != "" {
+			s.selfHosts[strings.ToLower(parsed.Host)] = struct{}{}
+			s.selfHosts[strings.ToLower(parsed.Hostname())] = struct{}{}
+		}
+	}
+}
+
 func (s *Service) SetSelfHosts(hosts ...string) {
 	s.selfHosts = make(map[string]struct{}, len(hosts))
 	for _, h := range hosts {
 		trimmed := strings.ToLower(strings.TrimSpace(h))
 		if trimmed != "" {
 			s.selfHosts[trimmed] = struct{}{}
+			if host, _, err := net.SplitHostPort(trimmed); err == nil && host != "" {
+				s.selfHosts[strings.ToLower(host)] = struct{}{}
+			}
 		}
 	}
+	if parsed, err := url.Parse(s.publicBaseURL); err == nil && parsed.Host != "" {
+		s.selfHosts[strings.ToLower(parsed.Host)] = struct{}{}
+		s.selfHosts[strings.ToLower(parsed.Hostname())] = struct{}{}
+	}
+}
+
+func (s *Service) isDefaultHost(host string) bool {
+	clean := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if clean == "" {
+		return true
+	}
+	if _, ok := s.selfHosts[clean]; ok {
+		return true
+	}
+	if h, _, err := net.SplitHostPort(clean); err == nil {
+		if _, ok := s.selfHosts[strings.ToLower(h)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveHostDomain returns ("", "", nil) for default app hosts, or (domainID, hostname, nil) for verified custom domains.
+func (s *Service) resolveHostDomain(ctx context.Context, host string) (string, string, error) {
+	if s.isDefaultHost(host) {
+		return "", "", nil
+	}
+	if s.domainResolver == nil {
+		return "", "", nil
+	}
+	domainID, domainHost, found, err := s.domainResolver.ResolveVerifiedDomainID(ctx, host)
+	if err != nil {
+		return "", "", err
+	}
+	if !found {
+		return "", "", ErrNotFound
+	}
+	return domainID, domainHost, nil
 }
 
 func GenerateRandomCode(length int) (string, error) {
@@ -214,6 +320,10 @@ func validateAliasFormat(raw string) (string, string) {
 }
 
 func (s *Service) CheckAlias(ctx context.Context, rawAlias string) (AliasCheckResponse, error) {
+	return s.CheckAliasInDomain(ctx, rawAlias, "")
+}
+
+func (s *Service) CheckAliasInDomain(ctx context.Context, rawAlias string, domainID string) (AliasCheckResponse, error) {
 	normalized, formatErr := validateAliasFormat(rawAlias)
 	if normalized == "" {
 		return AliasCheckResponse{
@@ -232,7 +342,7 @@ func (s *Service) CheckAlias(ctx context.Context, rawAlias string) (AliasCheckRe
 	}
 
 	if IsAliasReserved(normalized) {
-		suggestions, err := s.SuggestAlternativeAliases(ctx, normalized, 3)
+		suggestions, err := s.SuggestAlternativeAliasesInDomain(ctx, normalized, domainID, 3)
 		if err != nil {
 			return AliasCheckResponse{}, err
 		}
@@ -245,12 +355,12 @@ func (s *Service) CheckAlias(ctx context.Context, rawAlias string) (AliasCheckRe
 		}, nil
 	}
 
-	exists, err := s.repo.ExistsByCode(ctx, normalized)
+	exists, err := s.repo.ExistsByCodeInDomain(ctx, normalized, domainID)
 	if err != nil {
 		return AliasCheckResponse{}, err
 	}
 	if exists {
-		suggestions, err := s.SuggestAlternativeAliases(ctx, normalized, 3)
+		suggestions, err := s.SuggestAlternativeAliasesInDomain(ctx, normalized, domainID, 3)
 		if err != nil {
 			return AliasCheckResponse{}, err
 		}
@@ -271,6 +381,10 @@ func (s *Service) CheckAlias(ctx context.Context, rawAlias string) (AliasCheckRe
 }
 
 func (s *Service) SuggestAlternativeAliases(ctx context.Context, baseAlias string, count int) ([]string, error) {
+	return s.SuggestAlternativeAliasesInDomain(ctx, baseAlias, "", count)
+}
+
+func (s *Service) SuggestAlternativeAliasesInDomain(ctx context.Context, baseAlias string, domainID string, count int) ([]string, error) {
 	if count <= 0 {
 		count = 3
 	}
@@ -313,7 +427,7 @@ func (s *Service) SuggestAlternativeAliases(ctx context.Context, baseAlias strin
 		if _, dup := seen[key]; dup || IsAliasReserved(candidate) {
 			continue
 		}
-		exists, err := s.repo.ExistsByCode(ctx, candidate)
+		exists, err := s.repo.ExistsByCodeInDomain(ctx, candidate, domainID)
 		if err != nil {
 			return nil, err
 		}
@@ -337,7 +451,7 @@ func (s *Service) SuggestAlternativeAliases(ctx context.Context, baseAlias strin
 		if _, dup := seen[key]; dup || IsAliasReserved(candidate) {
 			continue
 		}
-		exists, err := s.repo.ExistsByCode(ctx, candidate)
+		exists, err := s.repo.ExistsByCodeInDomain(ctx, candidate, domainID)
 		if err != nil {
 			return nil, err
 		}
@@ -414,6 +528,10 @@ func (s *Service) GetGuestQuota(ctx context.Context, userID string, guestKey str
 }
 
 func (s *Service) Create(ctx context.Context, userID string, guestKey string, req CreateRequest, requestHost string) (CreateResponse, error) {
+	return s.CreateWithRole(ctx, userID, auth.RoleUser, guestKey, req, requestHost)
+}
+
+func (s *Service) CreateWithRole(ctx context.Context, userID string, actorRole auth.Role, guestKey string, req CreateRequest, requestHost string) (CreateResponse, error) {
 	normalizedURL, err := s.ValidateOriginalURL(req.OriginalURL, requestHost)
 	if err != nil {
 		return CreateResponse{}, &auth.ValidationError{
@@ -478,6 +596,56 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 		normalizedGuestKey = "ip:unknown"
 	}
 
+	// Validate optional custom domain.
+	var (
+		domainIDPtr *string
+		domainIDVal string
+		domainHost  string
+	)
+	if req.DomainID != nil && strings.TrimSpace(*req.DomainID) != "" {
+		if isGuest {
+			return CreateResponse{}, &auth.ValidationError{
+				Message: "Silakan masuk untuk menggunakan custom domain.",
+				Fields:  map[string]string{"domainId": "Custom domain hanya tersedia untuk pengguna yang masuk."},
+			}
+		}
+		if s.domainResolver == nil {
+			return CreateResponse{}, &auth.ValidationError{
+				Message: "Fitur custom domain belum diaktifkan.",
+				Fields:  map[string]string{"domainId": "Fitur custom domain belum diaktifkan."},
+			}
+		}
+		trimmedDomainID := strings.TrimSpace(*req.DomainID)
+		resolvedHost, err := s.domainResolver.ValidateDomainForUser(ctx, *ownerID, actorRole == auth.RoleAdmin, trimmedDomainID)
+		if err != nil {
+			return CreateResponse{}, &auth.ValidationError{
+				Message: err.Error(),
+				Fields:  map[string]string{"domainId": err.Error()},
+			}
+		}
+		domainIDVal = trimmedDomainID
+		domainIDPtr = &domainIDVal
+		domainHost = resolvedHost
+	}
+
+	// Validate optional tags.
+	var normalizedTags []Tag
+	if len(req.Tags) > 0 {
+		if isGuest {
+			return CreateResponse{}, &auth.ValidationError{
+				Message: "Silakan masuk untuk menambahkan tag pada short URL.",
+				Fields:  map[string]string{"tags": "Link tagging hanya tersedia untuk pengguna yang masuk."},
+			}
+		}
+		normalizedTags, err = NormalizeTagInputs(req.Tags)
+		if err != nil {
+			return CreateResponse{}, &auth.ValidationError{
+				Message: err.Error(),
+				Fields:  map[string]string{"tags": err.Error()},
+			}
+		}
+	}
+
 	// Pre-check custom alias before reserving guest quota so obvious invalid/colliding inputs don't fail awkwardly
 	if mode == ModeCustom {
 		if strings.TrimSpace(req.CustomAlias) == "" {
@@ -487,7 +655,7 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 				Fields:  map[string]string{"customAlias": msg},
 			}
 		}
-		check, err := s.CheckAlias(ctx, req.CustomAlias)
+		check, err := s.CheckAliasInDomain(ctx, req.CustomAlias, domainIDVal)
 		if err != nil {
 			return CreateResponse{}, err
 		}
@@ -528,9 +696,9 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 
 	var resp CreateResponse
 	if mode == ModeCustom {
-		resp, err = s.createCustom(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req.CustomAlias, expiresAt, passwordHash, redirectCode)
+		resp, err = s.createCustom(ctx, ownerID, domainIDPtr, domainHost, strings.TrimSpace(req.OriginalURL), normalizedURL, req.CustomAlias, expiresAt, passwordHash, redirectCode)
 	} else {
-		resp, err = s.createAuto(ctx, ownerID, strings.TrimSpace(req.OriginalURL), normalizedURL, req, expiresAt, passwordHash, redirectCode)
+		resp, err = s.createAuto(ctx, ownerID, domainIDPtr, domainHost, strings.TrimSpace(req.OriginalURL), normalizedURL, req, expiresAt, passwordHash, redirectCode)
 	}
 	if err != nil {
 		if isGuest {
@@ -539,11 +707,19 @@ func (s *Service) Create(ctx context.Context, userID string, guestKey string, re
 		return CreateResponse{}, err
 	}
 
+	if len(normalizedTags) > 0 && ownerID != nil {
+		savedTags, err := s.repo.SetTagsForLink(ctx, *ownerID, resp.URL.ID, normalizedTags)
+		if err != nil {
+			return CreateResponse{}, err
+		}
+		resp.URL.Tags = savedTags
+	}
+
 	resp.GuestQuota = reservedQuota
 	return resp, nil
 }
 
-func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL, normalizedURL, rawAlias string, expiresAt *time.Time, passwordHash *string, redirectCode int) (CreateResponse, error) {
+func (s *Service) createCustom(ctx context.Context, ownerID *string, domainID *string, domainHost, originalURL, normalizedURL, rawAlias string, expiresAt *time.Time, passwordHash *string, redirectCode int) (CreateResponse, error) {
 	if strings.TrimSpace(rawAlias) == "" {
 		msg := "Custom alias wajib diisi jika mode Custom Alias dipilih."
 		return CreateResponse{}, &auth.ValidationError{
@@ -552,7 +728,12 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 		}
 	}
 
-	check, err := s.CheckAlias(ctx, rawAlias)
+	domainIDVal := ""
+	if domainID != nil {
+		domainIDVal = *domainID
+	}
+
+	check, err := s.CheckAliasInDomain(ctx, rawAlias, domainIDVal)
 	if err != nil {
 		return CreateResponse{}, err
 	}
@@ -576,6 +757,8 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 
 	created, err := s.repo.Create(ctx, ShortURL{
 		UserID:           ownerID,
+		DomainID:         domainID,
+		Domain:           domainHost,
 		Code:             check.Alias,
 		OriginalURL:      originalURL,
 		NormalizedURL:    normalizedURL,
@@ -588,7 +771,7 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 	if err != nil {
 		// Race-condition safety: another concurrent request inserted the same alias
 		if errors.Is(err, ErrCodeTaken) {
-			suggestions, _ := s.SuggestAlternativeAliases(ctx, check.Alias, 3)
+			suggestions, _ := s.SuggestAlternativeAliasesInDomain(ctx, check.Alias, domainIDVal, 3)
 			return CreateResponse{}, &CollisionError{
 				Message:     fmt.Sprintf("Alias %q sudah digunakan oleh tautan lain (collision).", check.Alias),
 				Field:       "customAlias",
@@ -599,6 +782,9 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 		}
 		return CreateResponse{}, err
 	}
+	if created.Domain == "" {
+		created.Domain = domainHost
+	}
 
 	return CreateResponse{
 		Message: "Short URL berhasil dibuat.",
@@ -606,7 +792,7 @@ func (s *Service) createCustom(ctx context.Context, ownerID *string, originalURL
 	}, nil
 }
 
-func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, normalizedURL string, req CreateRequest, expiresAt *time.Time, passwordHash *string, redirectCode int) (CreateResponse, error) {
+func (s *Service) createAuto(ctx context.Context, ownerID *string, domainID *string, domainHost, originalURL, normalizedURL string, req CreateRequest, expiresAt *time.Time, passwordHash *string, redirectCode int) (CreateResponse, error) {
 	currentLen := clampCodeLength(req.CodeLength)
 	retryLog := make([]string, 0)
 	retries := 0
@@ -666,6 +852,8 @@ func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, 
 
 		created, err := s.repo.Create(ctx, ShortURL{
 			UserID:           ownerID,
+			DomainID:         domainID,
+			Domain:           domainHost,
 			Code:             candidate,
 			OriginalURL:      originalURL,
 			NormalizedURL:    normalizedURL,
@@ -686,6 +874,9 @@ func (s *Service) createAuto(ctx context.Context, ownerID *string, originalURL, 
 				continue
 			}
 			return CreateResponse{}, err
+		}
+		if created.Domain == "" {
+			created.Domain = domainHost
 		}
 
 		if retries > 0 {
@@ -851,6 +1042,8 @@ func (s *Service) List(ctx context.Context, actorID string, actorRole auth.Role,
 		StatusFilter: statusClean,
 		LinkStatus:   linkStatusClean,
 		RedirectCode: query.RedirectCode,
+		Tag:          query.Tag,
+		DomainID:     query.DomainID,
 		SortBy:       sortBy,
 		SortDir:      sortDir,
 		Page:         page,
@@ -914,7 +1107,9 @@ func (s *Service) Update(ctx context.Context, actorID string, actorRole auth.Rol
 		req.CustomAlias != nil ||
 		req.ExpiresAt.Set ||
 		req.Password.Set ||
-		req.RedirectCode != nil
+		req.RedirectCode != nil ||
+		req.DomainID.Set ||
+		req.Tags != nil
 	if !hasChanges {
 		return ShortURL{}, &auth.ValidationError{
 			Message: "Tidak ada perubahan yang dikirim.",
@@ -926,6 +1121,51 @@ func (s *Service) Update(ctx context.Context, actorID string, actorRole auth.Rol
 		NormalizedURL: item.NormalizedURL,
 		Code:          item.Code,
 		Mode:          item.Mode,
+	}
+
+	targetDomainID := ""
+	targetDomainHost := item.Domain
+	if item.DomainID != nil {
+		targetDomainID = *item.DomainID
+	}
+
+	if req.DomainID.Set {
+		params.UpdateDomain = true
+		if req.DomainID.Value == nil || strings.TrimSpace(*req.DomainID.Value) == "" {
+			params.DomainID = nil
+			targetDomainID = ""
+			targetDomainHost = ""
+		} else {
+			if s.domainResolver == nil {
+				return ShortURL{}, &auth.ValidationError{
+					Message: "Fitur custom domain belum diaktifkan.",
+					Fields:  map[string]string{"domainId": "Fitur custom domain belum diaktifkan."},
+				}
+			}
+			newDomainID := strings.TrimSpace(*req.DomainID.Value)
+			resolvedHost, err := s.domainResolver.ValidateDomainForUser(ctx, actorID, actorRole == auth.RoleAdmin, newDomainID)
+			if err != nil {
+				return ShortURL{}, &auth.ValidationError{
+					Message: err.Error(),
+					Fields:  map[string]string{"domainId": err.Error()},
+				}
+			}
+			params.DomainID = &newDomainID
+			targetDomainID = newDomainID
+			targetDomainHost = resolvedHost
+		}
+	}
+
+	var normalizedTags []Tag
+	if req.Tags != nil {
+		var err error
+		normalizedTags, err = NormalizeTagInputs(*req.Tags)
+		if err != nil {
+			return ShortURL{}, &auth.ValidationError{
+				Message: err.Error(),
+				Fields:  map[string]string{"tags": err.Error()},
+			}
+		}
 	}
 
 	if req.OriginalURL != nil {
@@ -951,7 +1191,7 @@ func (s *Service) Update(ctx context.Context, actorID string, actorRole auth.Rol
 		}
 
 		if !strings.EqualFold(trimmedAlias, item.Code) {
-			check, err := s.CheckAlias(ctx, trimmedAlias)
+			check, err := s.CheckAliasInDomain(ctx, trimmedAlias, targetDomainID)
 			if err != nil {
 				return ShortURL{}, err
 			}
@@ -1017,7 +1257,7 @@ func (s *Service) Update(ctx context.Context, actorID string, actorRole auth.Rol
 	updated, err := s.repo.Update(ctx, item.ID, params)
 	if err != nil {
 		if errors.Is(err, ErrCodeTaken) {
-			suggestions, _ := s.SuggestAlternativeAliases(ctx, params.Code, 3)
+			suggestions, _ := s.SuggestAlternativeAliasesInDomain(ctx, params.Code, targetDomainID, 3)
 			return ShortURL{}, &CollisionError{
 				Message:     fmt.Sprintf("Alias %q sudah digunakan oleh tautan lain (collision).", params.Code),
 				Field:       "customAlias",
@@ -1026,6 +1266,19 @@ func (s *Service) Update(ctx context.Context, actorID string, actorRole auth.Rol
 			}
 		}
 		return ShortURL{}, err
+	}
+	updated.Domain = targetDomainHost
+
+	if req.Tags != nil {
+		tagOwnerID := actorID
+		if item.UserID != nil && *item.UserID != "" {
+			tagOwnerID = *item.UserID
+		}
+		savedTags, err := s.repo.SetTagsForLink(ctx, tagOwnerID, updated.ID, normalizedTags)
+		if err != nil {
+			return ShortURL{}, err
+		}
+		updated.Tags = savedTags
 	}
 
 	return updated, nil
@@ -1233,12 +1486,22 @@ func (s *Service) UpdatePassword(ctx context.Context, actorID string, actorRole 
 
 // UnlockByCode memvalidasi password short URL, menambah jumlah klik secara atomic, lalu mengembalikan URL tujuan.
 func (s *Service) UnlockByCode(ctx context.Context, code string, password string) (UnlockResponse, error) {
+	return s.UnlockByCodeWithHost(ctx, code, password, "")
+}
+
+// UnlockByCodeWithHost memvalidasi password short URL dalam scope host (domain default atau custom domain terverifikasi).
+func (s *Service) UnlockByCodeWithHost(ctx context.Context, code string, password string, host string) (UnlockResponse, error) {
 	normalized, errMsg := validateAliasFormat(code)
 	if normalized == "" || errMsg != "" {
 		return UnlockResponse{}, ErrInvalidCode
 	}
 
-	item, err := s.repo.FindByCode(ctx, normalized)
+	domainID, _, err := s.resolveHostDomain(ctx, host)
+	if err != nil {
+		return UnlockResponse{}, err
+	}
+
+	item, err := s.repo.FindByCodeInDomain(ctx, normalized, domainID)
 	if err != nil {
 		return UnlockResponse{}, err
 	}
@@ -1265,7 +1528,7 @@ func (s *Service) UnlockByCode(ctx context.Context, code string, password string
 		return UnlockResponse{}, err
 	}
 
-	updated, err := s.repo.IncrementClicksIfNotExpired(ctx, normalized)
+	updated, err := s.repo.IncrementClicksIfNotExpiredInDomain(ctx, normalized, domainID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return UnlockResponse{}, ErrExpired
@@ -1274,6 +1537,8 @@ func (s *Service) UnlockByCode(ctx context.Context, code string, password string
 	}
 
 	return UnlockResponse{
+		ShortURLID:      updated.ID,
+		OwnerID:         updated.UserID,
 		Code:            updated.Code,
 		OriginalURL:     updated.OriginalURL,
 		NormalizedURL:   validated.String(),
@@ -1377,12 +1642,22 @@ func (s *Service) UpdateRedirectCode(ctx context.Context, actorID string, actorR
 
 // ResolveForHead melakukan lookup read-only untuk request HEAD /s/{code} TANPA menambah jumlah klik atau mengubah last_accessed_at.
 func (s *Service) ResolveForHead(ctx context.Context, code string) (ShortURL, error) {
+	return s.ResolveForHeadWithHost(ctx, code, "")
+}
+
+// ResolveForHeadWithHost melakukan lookup read-only dalam scope domain berdasarkan HTTP Host.
+func (s *Service) ResolveForHeadWithHost(ctx context.Context, code string, host string) (ShortURL, error) {
 	normalized, formatErr := validateAliasFormat(code)
 	if normalized == "" || formatErr != "" {
 		return ShortURL{}, ErrNotFound
 	}
 
-	item, err := s.repo.FindByCode(ctx, normalized)
+	domainID, _, err := s.resolveHostDomain(ctx, host)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	item, err := s.repo.FindByCodeInDomain(ctx, normalized, domainID)
 	if err != nil {
 		return ShortURL{}, err
 	}
@@ -1410,15 +1685,25 @@ func (s *Service) ResolveForHead(ctx context.Context, code string) (ShortURL, er
 }
 
 func (s *Service) ResolveForRedirect(ctx context.Context, code string) (ShortURL, error) {
+	return s.ResolveForRedirectWithHost(ctx, code, "")
+}
+
+// ResolveForRedirectWithHost mencari short URL sesuai host (default atau custom domain terverifikasi) dan menambah klik secara atomik.
+func (s *Service) ResolveForRedirectWithHost(ctx context.Context, code string, host string) (ShortURL, error) {
 	normalized, formatErr := validateAliasFormat(code)
 	if normalized == "" || formatErr != "" {
 		return ShortURL{}, ErrNotFound
 	}
 
-	item, err := s.repo.ResolveAndIncrementClicks(ctx, normalized)
+	domainID, _, err := s.resolveHostDomain(ctx, host)
+	if err != nil {
+		return ShortURL{}, err
+	}
+
+	item, err := s.repo.ResolveAndIncrementClicksInDomain(ctx, normalized, domainID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			if existing, findErr := s.repo.FindByCode(ctx, normalized); findErr == nil {
+			if existing, findErr := s.repo.FindByCodeInDomain(ctx, normalized, domainID); findErr == nil {
 				if !existing.IsActive {
 					return ShortURL{}, ErrLinkInactive
 				}

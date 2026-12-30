@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"scalable-url-shortener/backend/internal/access"
+	"scalable-url-shortener/backend/internal/admin"
 	"scalable-url-shortener/backend/internal/analytics"
 	"scalable-url-shortener/backend/internal/auth"
 	"scalable-url-shortener/backend/internal/config"
 	"scalable-url-shortener/backend/internal/database"
+	"scalable-url-shortener/backend/internal/developer"
 	"scalable-url-shortener/backend/internal/domain"
 	"scalable-url-shortener/backend/internal/httpx"
 	"scalable-url-shortener/backend/internal/profile"
@@ -136,6 +138,46 @@ func main() {
 	})
 	shortenerService.SetClickRecorder(clickRecorderAdapter{svc: analyticsService, logger: logger})
 	analyticsHandler := analytics.NewHandler(analyticsService, logger)
+
+	// Developer API (4.1 - 4.4)
+	apiKeyRepo := developer.NewPostgresAPIKeyRepository(pool)
+	apiKeyService := developer.NewAPIKeyService(apiKeyRepo)
+	apiKeyHandler := developer.NewAPIKeyHandler(apiKeyService, logger)
+
+	usageRepo := developer.NewPostgresUsageRepository(pool)
+	usageService := developer.NewUsageService(usageRepo, apiKeyRepo, logger)
+	usageHandler := developer.NewUsageHandler(usageService, logger)
+
+	webhookRepo := developer.NewPostgresWebhookRepository(pool)
+	webhookService := developer.NewWebhookService(webhookRepo, logger)
+	webhookHandler := developer.NewWebhookHandler(webhookService, logger)
+
+	// Administration (5.1 - 5.4)
+	systemService := admin.NewSystemService(pool, logger)
+	systemService.SetSSESubscriberCounter(analyticsHub.ActiveSubscribers)
+	systemHandler := admin.NewSystemHandler(systemService, logger)
+
+	userAdminRepo := admin.NewPostgresUserAdminRepository(pool)
+	userAdminService := admin.NewUserAdminService(userAdminRepo)
+	userAdminService.SetAuditRecorder(systemService.RecordAudit)
+	userAdminHandler := admin.NewUserAdminHandler(userAdminService, logger)
+
+	linkModRepo := admin.NewPostgresLinkModerationRepository(pool)
+	linkModService := admin.NewLinkModerationService(linkModRepo)
+	linkModService.SetAuditRecorder(systemService.RecordAudit)
+	linkModHandler := admin.NewLinkModerationHandler(linkModService, logger)
+
+	abuseRepo := admin.NewPostgresAbuseRepository(pool)
+	abuseService := admin.NewAbuseService(abuseRepo, linkModService)
+	abuseService.SetAuditRecorder(systemService.RecordAudit)
+	abuseHandler := admin.NewAbuseHandler(abuseService, logger)
+
+	publicAPIHandler := developer.NewPublicAPIHandler(apiKeyService, shortenerService, analyticsService, logger)
+	publicAPIHandler.SetUserStatusChecker(userAdminService.GetUserStatus)
+	publicAPIHandler.SetUsageHook(usageService)
+	publicAPIHandler.SetEventEmitter(webhookService.DispatchAsync)
+
+	shortenerService.SetClickRecorder(clickRecorderAdapter{svc: analyticsService, webhooks: webhookService, logger: logger})
 
 	shortenerHandler := shortener.NewHandler(shortenerService, logger)
 
@@ -342,6 +384,46 @@ func main() {
 		requireAuth(http.HandlerFunc(analyticsHandler.ExportCSV)),
 	)
 
+	// Developer API Management & Integration (4.1, 4.3, 4.4)
+	mux.HandleFunc("GET /api/openapi.json", developer.OpenAPIHandler(cfg.PublicBaseURL))
+	mux.Handle("POST /api/developer/keys", requireAuth(http.HandlerFunc(apiKeyHandler.Create)))
+	mux.Handle("GET /api/developer/keys", requireAuth(http.HandlerFunc(apiKeyHandler.List)))
+	mux.Handle("DELETE /api/developer/keys/{id}", requireAuth(http.HandlerFunc(apiKeyHandler.Revoke)))
+	mux.Handle("GET /api/developer/usage", requireAuth(http.HandlerFunc(usageHandler.Report)))
+	mux.Handle("GET /api/developer/webhooks", requireAuth(http.HandlerFunc(webhookHandler.List)))
+	mux.Handle("POST /api/developer/webhooks", requireAuth(http.HandlerFunc(webhookHandler.Create)))
+	mux.Handle("PUT /api/developer/webhooks/{id}", requireAuth(http.HandlerFunc(webhookHandler.Update)))
+	mux.Handle("DELETE /api/developer/webhooks/{id}", requireAuth(http.HandlerFunc(webhookHandler.Delete)))
+	mux.Handle("POST /api/developer/webhooks/{id}/test", requireAuth(http.HandlerFunc(webhookHandler.Test)))
+	mux.Handle("GET /api/developer/webhooks/{id}/deliveries", requireAuth(http.HandlerFunc(webhookHandler.Deliveries)))
+
+	// Public REST API v1 (4.2)
+	mux.Handle("POST /api/v1/links", publicAPIHandler.RequireAPIKey(developer.ScopeLinksWrite, publicAPIHandler.CreateLink))
+	mux.Handle("GET /api/v1/links", publicAPIHandler.RequireAPIKey(developer.ScopeLinksRead, publicAPIHandler.ListLinks))
+	mux.Handle("GET /api/v1/links/{id}", publicAPIHandler.RequireAPIKey(developer.ScopeLinksRead, publicAPIHandler.GetLink))
+	mux.Handle("PUT /api/v1/links/{id}", publicAPIHandler.RequireAPIKey(developer.ScopeLinksWrite, publicAPIHandler.UpdateLink))
+	mux.Handle("DELETE /api/v1/links/{id}", publicAPIHandler.RequireAPIKey(developer.ScopeLinksWrite, publicAPIHandler.DeleteLink))
+	mux.Handle("GET /api/v1/links/{id}/analytics", publicAPIHandler.RequireAPIKey(developer.ScopeAnalyticsRead, publicAPIHandler.GetLinkAnalytics))
+
+	// Abuse Report submission (public) (5.3)
+	mux.HandleFunc("POST /api/abuse/reports", abuseHandler.Submit)
+
+	// Administration endpoints (5.1 - 5.4)
+	mux.Handle("GET /api/admin/users/directory", requireAdmin(http.HandlerFunc(userAdminHandler.List)))
+	mux.Handle("POST /api/admin/users/{id}/suspend", requireAdmin(http.HandlerFunc(userAdminHandler.Suspend)))
+	mux.Handle("POST /api/admin/users/{id}/restore", requireAdmin(http.HandlerFunc(userAdminHandler.Restore)))
+	mux.Handle("GET /api/admin/links", requireAdmin(http.HandlerFunc(linkModHandler.List)))
+	mux.Handle("POST /api/admin/links/{id}/block", requireAdmin(http.HandlerFunc(linkModHandler.Block)))
+	mux.Handle("POST /api/admin/links/{id}/unblock", requireAdmin(http.HandlerFunc(linkModHandler.Unblock)))
+	mux.Handle("DELETE /api/admin/links/{id}", requireAdmin(http.HandlerFunc(linkModHandler.Remove)))
+	mux.Handle("GET /api/admin/abuse/reports", requireAdmin(http.HandlerFunc(abuseHandler.List)))
+	mux.Handle("POST /api/admin/abuse/reports/{id}/review", requireAdmin(http.HandlerFunc(abuseHandler.Review)))
+	mux.Handle("POST /api/admin/abuse/reports/{id}/resolve", requireAdmin(http.HandlerFunc(abuseHandler.Resolve)))
+	mux.Handle("GET /api/admin/system/overview", requireAdmin(http.HandlerFunc(systemHandler.Overview)))
+	mux.Handle("GET /api/admin/system/traffic", requireAdmin(http.HandlerFunc(systemHandler.Traffic)))
+	mux.Handle("GET /api/admin/system/health", requireAdmin(http.HandlerFunc(systemHandler.Health)))
+	mux.Handle("GET /api/admin/audit-logs", requireAdmin(http.HandlerFunc(systemHandler.AuditLogs)))
+
 	handler := httpx.Recover(logger)(
 		httpx.RequestLogger(logger)(
 			httpx.CORS(cfg.CORSAllowedOrigins)(mux),
@@ -378,12 +460,13 @@ func main() {
 }
 
 type clickRecorderAdapter struct {
-	svc    *analytics.Service
-	logger *slog.Logger
+	svc      *analytics.Service
+	webhooks *developer.WebhookService
+	logger   *slog.Logger
 }
 
 func (a clickRecorderAdapter) RecordClick(ctx context.Context, meta shortener.ClickMeta) {
-	if _, err := a.svc.RecordClick(ctx, analytics.RecordInput{
+	saved, err := a.svc.RecordClick(ctx, analytics.RecordInput{
 		ShortURLID:     meta.ShortURLID,
 		OwnerID:        meta.OwnerID,
 		Code:           meta.Code,
@@ -396,7 +479,22 @@ func (a clickRecorderAdapter) RecordClick(ctx context.Context, meta shortener.Cl
 		CountryHeader:  meta.CountryHeader,
 		CityHeader:     meta.CityHeader,
 		ClickedAt:      meta.ClickedAt,
-	}); err != nil {
+	})
+	if err != nil {
 		a.logger.Warn("failed to record click analytics", "code", meta.Code, "error", err)
+		return
+	}
+	if a.webhooks != nil && meta.OwnerID != nil && *meta.OwnerID != "" {
+		a.webhooks.DispatchAsync(*meta.OwnerID, developer.EventLinkClicked, map[string]any{
+			"eventId":    saved.ID,
+			"shortUrlId": saved.ShortURLID,
+			"code":       saved.Code,
+			"country":    saved.Country,
+			"deviceType": saved.DeviceType,
+			"browser":    saved.Browser,
+			"os":         saved.OS,
+			"isBot":      saved.IsBot,
+			"clickedAt":  saved.ClickedAt,
+		})
 	}
 }

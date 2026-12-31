@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "ringkas-api"
+    metrics_path: /metrics
+    # Uses Docker embedded DNS so scaled `api` replicas are scraped automatically.
+    dns_sd_configs:
+      - names:
+          - api
+        type: A
+        port: 8080
+    # If METRICS_TOKEN is configured on the API, uncomment and match it here:
+    # authorization:
+    #   credentials: "REPLACE_WITH_METRICS_TOKEN"

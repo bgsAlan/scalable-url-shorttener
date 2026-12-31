@@ -1,11 +1,39 @@
 package httpx
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 )
+
+type requestIDCtxKey struct{}
+
+// RequestIDFromContext returns the correlation ID attached by RequestID middleware.
+func RequestIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDCtxKey{}).(string)
+	return id
+}
+
+// RequestID propagates or generates an X-Request-Id header for structured log correlation.
+func RequestID() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+			if id == "" || len(id) > 64 {
+				var b [12]byte
+				_, _ = rand.Read(b[:])
+				id = hex.EncodeToString(b[:])
+			}
+			w.Header().Set("X-Request-Id", id)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDCtxKey{}, id)))
+		})
+	}
+}
 
 type statusRecorder struct {
 	http.ResponseWriter

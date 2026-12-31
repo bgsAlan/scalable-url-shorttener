@@ -21,6 +21,7 @@ import (
 	"scalable-url-shortener/backend/internal/httpx"
 	"scalable-url-shortener/backend/internal/profile"
 	"scalable-url-shortener/backend/internal/queue"
+	"scalable-url-shortener/backend/internal/reliability"
 	"scalable-url-shortener/backend/internal/shortener"
 )
 
@@ -174,6 +175,8 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 
 	webhookRepo := developer.NewPostgresWebhookRepository(pool)
 	webhookService := developer.NewWebhookService(webhookRepo, logger)
+	dlqStore := reliability.NewPostgresDeadLetterStore(pool)
+	webhookService.SetDeadLetterStore(dlqStore)
 	webhookHandler := developer.NewWebhookHandler(webhookService, logger)
 
 	// 7. Administration module (5.1 - 5.4)
@@ -206,6 +209,7 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 	shortenerService.SetClickRecorder(clickRecorderAdapter{
 		svc:      analyticsService,
 		webhooks: webhookService,
+		dedup:    reliability.NewDeduplicator(2*time.Second, 50000),
 		logger:   logger,
 	})
 	shortenerHandler := shortener.NewHandler(shortenerService, logger)

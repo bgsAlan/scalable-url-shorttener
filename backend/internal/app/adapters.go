@@ -7,6 +7,7 @@ import (
 
 	"scalable-url-shortener/backend/internal/analytics"
 	"scalable-url-shortener/backend/internal/developer"
+	"scalable-url-shortener/backend/internal/reliability"
 	"scalable-url-shortener/backend/internal/shortener"
 )
 
@@ -14,10 +15,17 @@ import (
 type clickRecorderAdapter struct {
 	svc      *analytics.Service
 	webhooks *developer.WebhookService
+	dedup    *reliability.Deduplicator
 	logger   *slog.Logger
 }
 
 func (a clickRecorderAdapter) RecordClick(ctx context.Context, meta shortener.ClickMeta) {
+	if a.dedup != nil && meta.ShortURLID != "" && !meta.ClickedAt.IsZero() {
+		key := meta.ShortURLID + ":" + meta.ClientIP + ":" + meta.ClickedAt.UTC().Format("2006-01-02T15:04:05")
+		if !a.dedup.Claim(key) {
+			return
+		}
+	}
 	saved, err := a.svc.RecordClick(ctx, analytics.RecordInput{
 		ShortURLID:     meta.ShortURLID,
 		OwnerID:        meta.OwnerID,

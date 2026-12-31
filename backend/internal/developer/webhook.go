@@ -26,6 +26,7 @@ import (
 
 	"scalable-url-shortener/backend/internal/auth"
 	"scalable-url-shortener/backend/internal/httpx"
+	"scalable-url-shortener/backend/internal/reliability"
 )
 
 var (
@@ -391,8 +392,14 @@ func normalizeWebhookEvents(events []string) ([]string, error) {
 
 type WebhookService struct {
 	repo   WebhookRepository
+	dlq    reliability.DeadLetterStore
 	client *http.Client
 	logger *slog.Logger
+}
+
+// SetDeadLetterStore enables persisting exhausted webhook deliveries for inspection and replay.
+func (s *WebhookService) SetDeadLetterStore(store reliability.DeadLetterStore) {
+	s.dlq = store
 }
 
 func NewWebhookService(repo WebhookRepository, logger *slog.Logger) *WebhookService {
@@ -552,31 +559,68 @@ func (s *WebhookService) deliver(ctx context.Context, wh Webhook, eventType stri
 		DeliveredAt: now,
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, wh.URL, bytes.NewReader(body))
-	if err != nil {
-		delivery.ErrorMessage = err.Error()
-		saved, _ := s.repo.RecordDelivery(ctx, delivery)
-		return saved
-	}
 	ts := strconv.FormatInt(now.Unix(), 10)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Ringkas-Webhook/1.0")
-	req.Header.Set("X-Ringkas-Event", eventType)
-	req.Header.Set("X-Ringkas-Timestamp", ts)
-	req.Header.Set("X-Ringkas-Signature", SignWebhookPayloadAt(wh.Secret, ts, body))
+	sig := SignWebhookPayloadAt(wh.Secret, ts, body)
+	retryCfg := reliability.RetryConfig{
+		MaxAttempts: 2,
+		BaseDelay:   150 * time.Millisecond,
+		MaxDelay:    500 * time.Millisecond,
+		Jitter:      true,
+	}
 
 	start := time.Now()
-	resp, err := s.client.Do(req)
-	delivery.ResponseTimeMs = int(time.Since(start).Milliseconds())
-	if err != nil {
-		delivery.ErrorMessage = err.Error()
-	} else {
+	var lastStatus *int
+	var lastErr error
+	attempts, _ := reliability.DoRetry(ctx, retryCfg, func(err error) bool {
+		if lastStatus != nil && *lastStatus >= 400 && *lastStatus < 500 && *lastStatus != http.StatusTooManyRequests {
+			return false
+		}
+		return err != nil
+	}, func(_ int) error {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, wh.URL, bytes.NewReader(body))
+		if reqErr != nil {
+			lastStatus = nil
+			lastErr = reqErr
+			return reqErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Ringkas-Webhook/1.0")
+		req.Header.Set("X-Ringkas-Event", eventType)
+		req.Header.Set("X-Ringkas-Timestamp", ts)
+		req.Header.Set("X-Ringkas-Signature", sig)
+
+		resp, doErr := s.client.Do(req)
+		if doErr != nil {
+			lastStatus = nil
+			lastErr = doErr
+			return doErr
+		}
 		defer resp.Body.Close()
 		code := resp.StatusCode
-		delivery.StatusCode = &code
-		delivery.Success = code >= 200 && code < 300
-		if !delivery.Success {
-			delivery.ErrorMessage = fmt.Sprintf("HTTP %d", code)
+		lastStatus = &code
+		if code >= 200 && code < 300 {
+			lastErr = nil
+			return nil
+		}
+		lastErr = fmt.Errorf("HTTP %d", code)
+		return lastErr
+	})
+	delivery.ResponseTimeMs = int(time.Since(start).Milliseconds())
+	delivery.StatusCode = lastStatus
+	delivery.Success = lastErr == nil
+	if lastErr != nil {
+		delivery.ErrorMessage = lastErr.Error()
+		if s.dlq != nil {
+			_, _ = s.dlq.Record(ctx, reliability.FailedEvent{
+				Source:       "webhook",
+				EventType:    eventType,
+				EventKey:     wh.ID + ":" + ts,
+				Payload:      body,
+				ErrorMessage: lastErr.Error(),
+				Attempts:     attempts,
+				MaxAttempts:  retryCfg.MaxAttempts,
+				Status:       reliability.StatusExhausted,
+			})
 		}
 	}
 

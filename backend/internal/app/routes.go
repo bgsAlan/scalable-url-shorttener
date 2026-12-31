@@ -1,11 +1,13 @@
 package app
 
 import (
+	"fmt"
 	"net/http"
 	"time"
 
 	"scalable-url-shortener/backend/internal/developer"
 	"scalable-url-shortener/backend/internal/httpx"
+	"scalable-url-shortener/backend/internal/observability"
 )
 
 // AuthMode describes the authentication contract required for a route.
@@ -33,11 +35,21 @@ type HealthResponse struct {
 	Status string `json:"status"`
 }
 
+// ReadinessResponse defines the JSON contract returned by GET /api/ready.
+type ReadinessResponse struct {
+	Status     string `json:"status"`
+	Database   string `json:"database"`
+	Cache      string `json:"cache"`
+	InstanceID string `json:"instanceId,omitempty"`
+}
+
 // RouteManifest is the canonical API route contract shared across modules and verified by tests.
 func RouteManifest() []RouteEntry {
 	return []RouteEntry{
-		// System health
+		// System health, readiness & observability metrics
 		{Method: http.MethodGet, Path: "/api/health", Module: "system", Auth: AuthPublic},
+		{Method: http.MethodGet, Path: "/api/ready", Module: "system", Auth: AuthPublic},
+		{Method: http.MethodGet, Path: "/metrics", Module: "system", Auth: AuthPublic},
 
 		// Auth
 		{Method: http.MethodPost, Path: "/api/auth/register", Module: "auth", Auth: AuthPublic},
@@ -136,6 +148,8 @@ func RouteManifest() []RouteEntry {
 		{Method: http.MethodGet, Path: "/api/admin/system/overview", Module: "admin", Auth: AuthAdmin},
 		{Method: http.MethodGet, Path: "/api/admin/system/traffic", Module: "admin", Auth: AuthAdmin},
 		{Method: http.MethodGet, Path: "/api/admin/system/health", Module: "admin", Auth: AuthAdmin},
+		{Method: http.MethodGet, Path: "/api/admin/system/metrics", Module: "admin", Auth: AuthAdmin},
+		{Method: http.MethodGet, Path: "/api/admin/system/errors", Module: "admin", Auth: AuthAdmin},
 		{Method: http.MethodGet, Path: "/api/admin/audit-logs", Module: "admin", Auth: AuthAdmin},
 	}
 }
@@ -154,15 +168,54 @@ func NewRouter(c *Container) http.Handler {
 	c.registerPublicAPIRoutes(mux)
 	c.registerAdminRoutes(mux)
 
-	return httpx.Recover(c.Logger)(
-		httpx.RequestLogger(c.Logger)(
-			instanceHeader(c.Config.InstanceID)(
-				httpx.SecurityHeaders(c.Config.AppEnv == "production")(
-					httpx.CORS(c.Config.CORSAllowedOrigins)(mux),
-				),
-			),
-		),
-	)
+	var root http.Handler = mux
+	root = httpx.CORS(c.Config.CORSAllowedOrigins)(root)
+	root = httpx.SecurityHeaders(c.Config.AppEnv == "production")(root)
+	root = instanceHeader(c.Config.InstanceID)(root)
+	if c.ErrorTracker != nil {
+		root = trackErrors(c.ErrorTracker)(root)
+	}
+	if c.Metrics != nil {
+		root = c.Metrics.Middleware(root)
+	}
+	root = httpx.RequestLogger(c.Logger)(root)
+	root = httpx.Recover(c.Logger)(root)
+	root = httpx.RequestID()(root)
+	return root
+}
+
+type errorStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *errorStatusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *errorStatusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func trackErrors(tracker *observability.ErrorTracker) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := &errorStatusWriter{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+			if rec.status >= http.StatusInternalServerError {
+				tracker.Record(observability.ErrorEvent{
+					RequestID: httpx.RequestIDFromContext(r.Context()),
+					Method:    r.Method,
+					Path:      r.URL.Path,
+					Status:    rec.status,
+					Message:   fmt.Sprintf("HTTP %d %s", rec.status, http.StatusText(rec.status)),
+				})
+			}
+		})
+	}
 }
 
 func instanceHeader(instanceID string) func(http.Handler) http.Handler {
@@ -186,6 +239,56 @@ func (c *Container) limitIP(scope string, limit int, window time.Duration, h htt
 
 func (c *Container) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", c.healthHandler)
+	mux.HandleFunc("GET /api/ready", c.readyHandler)
+	mux.HandleFunc("GET /metrics", c.metricsHandler)
+}
+
+func (c *Container) readyHandler(w http.ResponseWriter, r *http.Request) {
+	dbStatus := "ok"
+	cacheStatus := "disabled"
+	if c.CacheActive {
+		cacheStatus = "connected"
+	}
+	status := http.StatusOK
+	overall := "ready"
+	if err := c.PingDB(r.Context()); err != nil {
+		dbStatus = "down"
+		overall = "not_ready"
+		status = http.StatusServiceUnavailable
+	}
+	httpx.WriteJSON(w, status, ReadinessResponse{
+		Status:     overall,
+		Database:   dbStatus,
+		Cache:      cacheStatus,
+		InstanceID: c.Config.InstanceID,
+	})
+}
+
+func (c *Container) metricsHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	if c.Metrics == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write([]byte(c.Metrics.RenderPrometheus()))
+}
+
+func (c *Container) adminMetricsHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if c.Metrics == nil {
+		httpx.WriteJSON(w, http.StatusOK, observability.MetricsSnapshot{})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, c.Metrics.Snapshot())
+}
+
+func (c *Container) adminErrorsHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if c.ErrorTracker == nil {
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"errors": []observability.ErrorEvent{}})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"errors": c.ErrorTracker.Recent(50)})
 }
 
 func (c *Container) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -304,5 +407,7 @@ func (c *Container) registerAdminRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/admin/system/overview", c.RequireAdmin(http.HandlerFunc(c.SystemHandler.Overview)))
 	mux.Handle("GET /api/admin/system/traffic", c.RequireAdmin(http.HandlerFunc(c.SystemHandler.Traffic)))
 	mux.Handle("GET /api/admin/system/health", c.RequireAdmin(http.HandlerFunc(c.SystemHandler.Health)))
+	mux.Handle("GET /api/admin/system/metrics", c.RequireAdmin(http.HandlerFunc(c.adminMetricsHandler)))
+	mux.Handle("GET /api/admin/system/errors", c.RequireAdmin(http.HandlerFunc(c.adminErrorsHandler)))
 	mux.Handle("GET /api/admin/audit-logs", c.RequireAdmin(http.HandlerFunc(c.SystemHandler.AuditLogs)))
 }

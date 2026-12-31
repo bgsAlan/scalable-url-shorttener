@@ -4,6 +4,8 @@ import {
     ApiError,
     blockAdminLinkApi,
     getSystemHealthApi,
+    getSystemMetricsApi,
+    getSystemErrorsApi,
     getSystemOverviewApi,
     getSystemTrafficApi,
     listAbuseReportsApi,
@@ -22,7 +24,9 @@ import {
     type AuditLogItem,
     type ModeratedLinkItem,
     type ModerationSummary,
+    type SystemErrorEvent,
     type SystemHealthResponse,
+    type SystemMetricsSnapshot,
     type SystemOverviewResponse,
     type SystemTrafficPoint,
     type User,
@@ -45,6 +49,8 @@ const subTab = ref<AdminSubTab>('overview')
 // System overview & health
 const overview = ref<SystemOverviewResponse | null>(null)
 const health = ref<SystemHealthResponse | null>(null)
+const metrics = ref<SystemMetricsSnapshot | null>(null)
+const recentErrors = ref<SystemErrorEvent[]>([])
 const trafficRange = ref<'24h' | '7d' | '30d'>('24h')
 const trafficPoints = ref<SystemTrafficPoint[]>([])
 const loadingSystem = ref(false)
@@ -106,14 +112,18 @@ function formatUptime(sec: number): string {
 async function loadSystem() {
     loadingSystem.value = true
     try {
-        const [ov, hl, tr] = await Promise.all([
+        const [ov, hl, tr, mt, er] = await Promise.all([
             getSystemOverviewApi(),
             getSystemHealthApi(),
             getSystemTrafficApi(trafficRange.value),
+            getSystemMetricsApi(),
+            getSystemErrorsApi(),
         ])
         overview.value = ov
         health.value = hl
         trafficPoints.value = tr.points
+        metrics.value = mt
+        recentErrors.value = er.errors
     } catch (err) {
         emit('error', err instanceof ApiError ? err.message : 'Gagal memuat status sistem.')
     } finally {
@@ -392,6 +402,40 @@ onMounted(() => {
                 <p class="mt-2.5 font-mono text-[11px] text-slate-400">
                     {{ health.goVersion }} · {{ health.numCpu }} CPU · DB Pool {{ health.dbOpenConns }}/{{ health.dbMaxConns }} ({{ health.dbIdleConns }} idle)
                 </p>
+            </div>
+
+            <!-- Live HTTP Metrics & Error Monitoring (6.7) -->
+            <div v-if="metrics" class="rounded-2xl border border-slate-200/80 bg-white p-4">
+                <div class="mb-3 flex items-center justify-between">
+                    <h3 class="text-xs font-bold uppercase tracking-wide text-slate-600">Metrics & Error Monitoring</h3>
+                    <span class="font-mono text-[10px] text-slate-400">Prometheus: /metrics</span>
+                </div>
+                <dl class="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+                    <div class="rounded-xl bg-slate-50 p-3">
+                        <dt class="text-slate-400">HTTP Requests</dt>
+                        <dd class="mt-1 font-mono font-bold text-slate-900">{{ metrics.totalRequests.toLocaleString('id-ID') }} ({{ metrics.inFlight }} active)</dd>
+                    </div>
+                    <div class="rounded-xl bg-slate-50 p-3">
+                        <dt class="text-slate-400">Avg Latency</dt>
+                        <dd class="mt-1 font-mono font-bold text-slate-900">{{ metrics.avgLatencyMs }} ms</dd>
+                    </div>
+                    <div class="rounded-xl bg-slate-50 p-3">
+                        <dt class="text-slate-400">Errors (4xx / 5xx)</dt>
+                        <dd class="mt-1 font-mono font-bold" :class="metrics.totalErrors5xx > 0 ? 'text-rose-600' : 'text-slate-900'">{{ metrics.total4xx }} / {{ metrics.totalErrors5xx }}</dd>
+                    </div>
+                    <div class="rounded-xl bg-slate-50 p-3">
+                        <dt class="text-slate-400">Worker Queue</dt>
+                        <dd class="mt-1 font-mono font-bold text-slate-900">{{ metrics.queueDepth }} q · {{ metrics.queueProcessed }} ok · {{ metrics.queueDropped }} drop</dd>
+                    </div>
+                </dl>
+                <div v-if="recentErrors.length > 0" class="mt-3 rounded-xl border border-rose-100 bg-rose-50/50 p-3">
+                    <p class="mb-1.5 text-[11px] font-semibold text-rose-700">Recent 5xx Errors ({{ recentErrors.length }})</p>
+                    <ul class="space-y-1 font-mono text-[11px] text-rose-800">
+                        <li v-for="(ev, idx) in recentErrors.slice(0, 5)" :key="idx" class="truncate">
+                            [{{ ev.status }}] {{ ev.method }} {{ ev.path }} — {{ ev.message }} <span v-if="ev.requestId" class="text-rose-400">(req={{ ev.requestId }})</span>
+                        </li>
+                    </ul>
+                </div>
             </div>
         </div>
 

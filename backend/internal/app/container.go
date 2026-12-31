@@ -19,6 +19,7 @@ import (
 	"scalable-url-shortener/backend/internal/developer"
 	"scalable-url-shortener/backend/internal/domain"
 	"scalable-url-shortener/backend/internal/httpx"
+	"scalable-url-shortener/backend/internal/observability"
 	"scalable-url-shortener/backend/internal/profile"
 	"scalable-url-shortener/backend/internal/queue"
 	"scalable-url-shortener/backend/internal/reliability"
@@ -45,10 +46,13 @@ type RuntimeDeps struct {
 
 // Container is the single Dependency Injection composition root for the modular monolith.
 type Container struct {
-	Config  config.Config
-	Logger  *slog.Logger
-	PingDB  DBPinger
-	Workers *queue.Pool
+	Config       config.Config
+	Logger       *slog.Logger
+	PingDB       DBPinger
+	CacheActive  bool
+	Workers      *queue.Pool
+	Metrics      *observability.Metrics
+	ErrorTracker *observability.ErrorTracker
 
 	// Auth middleware chains & IP rate limiter
 	RequireAuth  func(http.Handler) http.Handler
@@ -225,11 +229,23 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 		return pool.Ping(bounded)
 	}
 
+	metrics := observability.NewMetrics()
+	if rt.Workers != nil {
+		metrics.SetQueueStatsProvider(func() (int, int, uint64, uint64, uint64, uint64) {
+			st := rt.Workers.Stats()
+			return st.Workers, st.QueueDepth, st.Enqueued, st.Processed, st.Dropped, st.Panics
+		})
+	}
+	errorTracker := observability.NewErrorTracker(100)
+
 	return &Container{
 		Config:           cfg,
 		Logger:           logger,
 		PingDB:           pingDB,
+		CacheActive:      redisStore != nil,
 		Workers:          rt.Workers,
+		Metrics:          metrics,
+		ErrorTracker:     errorTracker,
 		RequireAuth:      auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleUser, auth.RoleAdmin),
 		OptionalAuth:     auth.OptionalAuth(tokenManager, cfg.CookieName, accessService.ResolveRole),
 		RequireAdmin:     auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleAdmin),

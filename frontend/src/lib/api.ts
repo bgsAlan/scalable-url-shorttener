@@ -1479,6 +1479,41 @@ export function getSystemHealthApi(): Promise<SystemHealthResponse> {
     return request('/api/admin/system/health')
 }
 
+export interface SystemMetricsSnapshot {
+    uptimeSeconds: number
+    totalRequests: number
+    inFlight: number
+    totalErrors5xx: number
+    total4xx: number
+    avgLatencyMs: number
+    statusCounts: Record<string, number>
+    goroutines: number
+    memoryAllocMb: number
+    queueWorkers: number
+    queueDepth: number
+    queueEnqueued: number
+    queueProcessed: number
+    queueDropped: number
+    queuePanics: number
+}
+
+export interface SystemErrorEvent {
+    timestamp: string
+    requestId?: string
+    method?: string
+    path?: string
+    status: number
+    message: string
+}
+
+export function getSystemMetricsApi(): Promise<SystemMetricsSnapshot> {
+    return request('/api/admin/system/metrics')
+}
+
+export function getSystemErrorsApi(): Promise<{ errors: SystemErrorEvent[] }> {
+    return request('/api/admin/system/errors')
+}
+
 export function listAuditLogsApi(params?: {
     action?: string
     targetType?: string

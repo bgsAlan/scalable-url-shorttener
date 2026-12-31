@@ -1,0 +1,196 @@
+package app
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"scalable-url-shortener/backend/internal/access"
+	"scalable-url-shortener/backend/internal/admin"
+	"scalable-url-shortener/backend/internal/analytics"
+	"scalable-url-shortener/backend/internal/auth"
+	"scalable-url-shortener/backend/internal/config"
+	"scalable-url-shortener/backend/internal/developer"
+	"scalable-url-shortener/backend/internal/domain"
+	"scalable-url-shortener/backend/internal/profile"
+	"scalable-url-shortener/backend/internal/shortener"
+)
+
+// DBPinger abstracts database readiness checks for the HTTP health contract.
+type DBPinger func(ctx context.Context) error
+
+// Container is the single Dependency Injection composition root for the modular monolith.
+type Container struct {
+	Config config.Config
+	Logger *slog.Logger
+	PingDB DBPinger
+
+	// Auth middleware chains
+	RequireAuth  func(http.Handler) http.Handler
+	OptionalAuth func(http.Handler) http.Handler
+	RequireAdmin func(http.Handler) http.Handler
+
+	// Handlers grouped by module
+	AuthHandler      *auth.Handler
+	ProfileHandler   *profile.Handler
+	AccessHandler    *access.Handler
+	ShortenerHandler *shortener.Handler
+	DomainHandler    *domain.Handler
+	AnalyticsHandler *analytics.Handler
+	APIKeyHandler    *developer.APIKeyHandler
+	UsageHandler     *developer.UsageHandler
+	WebhookHandler   *developer.WebhookHandler
+	PublicAPIHandler *developer.PublicAPIHandler
+	SystemHandler    *admin.SystemHandler
+	UserAdminHandler *admin.UserAdminHandler
+	LinkModHandler   *admin.LinkModerationHandler
+	AbuseHandler     *admin.AbuseHandler
+}
+
+// NewContainer wires all repositories, services, cross-module adapters, and HTTP handlers.
+func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger) (*Container, error) {
+	cookieMaxAge := int(cfg.JWTExpiresIn.Seconds())
+	selfHosts := collectSelfHosts(cfg)
+
+	// 1. Auth module
+	tokenManager := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTIssuer, cfg.JWTExpiresIn)
+	userRepo := auth.NewPostgresRepository(pool)
+	authService, err := auth.NewService(userRepo, tokenManager)
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.AdminEmails) > 0 {
+		authService.SetBootstrapAdminEmails(cfg.AdminEmails)
+	}
+	authHandler := auth.NewHandler(authService, logger, cfg.CookieName, cfg.CookieSecure, cookieMaxAge)
+
+	// 2. Profile module
+	profileRepo := profile.NewPostgresRepository(pool)
+	profileService := profile.NewService(profileRepo, tokenManager)
+	profileHandler := profile.NewHandler(profileService, logger, cfg.CookieName, cfg.CookieSecure, cookieMaxAge)
+
+	// 3. Access & RBAC module
+	accessRepo := access.NewPostgresRepository(pool)
+	if len(cfg.AdminEmails) > 0 {
+		promoted, err := accessRepo.PromoteEmailsToAdmin(ctx, cfg.AdminEmails)
+		if err != nil {
+			logger.Error("failed to promote bootstrap admins", "error", err)
+			return nil, err
+		}
+		if promoted > 0 {
+			logger.Info("promoted bootstrap administrators", "count", promoted)
+		}
+	}
+	accessService := access.NewService(accessRepo)
+	accessHandler := access.NewHandler(accessService, logger)
+
+	// 4. Shortener & Domain modules
+	shortenerRepo := shortener.NewPostgresRepository(pool)
+	shortenerService := shortener.NewService(shortenerRepo, cfg.AppEnv != "production")
+	shortenerService.SetSelfHosts(selfHosts...)
+
+	domainRepo := domain.NewPostgresRepository(pool)
+	domainService := domain.NewService(domainRepo)
+	domainService.SetReservedHosts(selfHosts...)
+	domainHandler := domain.NewHandler(domainService, logger)
+
+	shortenerService.SetDomainResolver(domainService)
+	shortenerService.SetPublicBaseURL(cfg.PublicBaseURL)
+
+	// 5. Analytics module
+	analyticsRepo := analytics.NewPostgresRepository(pool)
+	analyticsHub := analytics.NewHub()
+	analyticsService := analytics.NewService(analyticsRepo, analyticsHub)
+	analyticsService.SetLinkLookup(makeLinkLookupAdapter(shortenerRepo))
+	analyticsHandler := analytics.NewHandler(analyticsService, logger)
+
+	// 6. Developer API module (4.1 - 4.4)
+	apiKeyRepo := developer.NewPostgresAPIKeyRepository(pool)
+	apiKeyService := developer.NewAPIKeyService(apiKeyRepo)
+	apiKeyHandler := developer.NewAPIKeyHandler(apiKeyService, logger)
+
+	usageRepo := developer.NewPostgresUsageRepository(pool)
+	usageService := developer.NewUsageService(usageRepo, apiKeyRepo, logger)
+	usageHandler := developer.NewUsageHandler(usageService, logger)
+
+	webhookRepo := developer.NewPostgresWebhookRepository(pool)
+	webhookService := developer.NewWebhookService(webhookRepo, logger)
+	webhookHandler := developer.NewWebhookHandler(webhookService, logger)
+
+	// 7. Administration module (5.1 - 5.4)
+	systemRepo := admin.NewPostgresSystemRepository(pool)
+	systemService := admin.NewSystemService(systemRepo, logger)
+	systemService.SetSSESubscriberCounter(analyticsHub.ActiveSubscribers)
+	systemHandler := admin.NewSystemHandler(systemService, logger)
+
+	userAdminRepo := admin.NewPostgresUserAdminRepository(pool)
+	userAdminService := admin.NewUserAdminService(userAdminRepo)
+	userAdminService.SetAuditRecorder(systemService.RecordAudit)
+	userAdminHandler := admin.NewUserAdminHandler(userAdminService, logger)
+
+	linkModRepo := admin.NewPostgresLinkModerationRepository(pool)
+	linkModService := admin.NewLinkModerationService(linkModRepo)
+	linkModService.SetAuditRecorder(systemService.RecordAudit)
+	linkModHandler := admin.NewLinkModerationHandler(linkModService, logger)
+
+	abuseRepo := admin.NewPostgresAbuseRepository(pool)
+	abuseService := admin.NewAbuseService(abuseRepo, linkModService)
+	abuseService.SetAuditRecorder(systemService.RecordAudit)
+	abuseHandler := admin.NewAbuseHandler(abuseService, logger)
+
+	// 8. Cross-module event & status adapters (wired once)
+	shortenerService.SetClickRecorder(clickRecorderAdapter{
+		svc:      analyticsService,
+		webhooks: webhookService,
+		logger:   logger,
+	})
+	shortenerHandler := shortener.NewHandler(shortenerService, logger)
+
+	publicAPIHandler := developer.NewPublicAPIHandler(apiKeyService, shortenerService, analyticsService, logger)
+	publicAPIHandler.SetUserStatusChecker(userAdminService.GetUserStatus)
+	publicAPIHandler.SetUsageHook(usageService)
+	publicAPIHandler.SetEventEmitter(webhookService.DispatchAsync)
+
+	pingDB := func(pingCtx context.Context) error {
+		bounded, cancel := context.WithTimeout(pingCtx, 2*time.Second)
+		defer cancel()
+		return pool.Ping(bounded)
+	}
+
+	return &Container{
+		Config:           cfg,
+		Logger:           logger,
+		PingDB:           pingDB,
+		RequireAuth:      auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleUser, auth.RoleAdmin),
+		OptionalAuth:     auth.OptionalAuth(tokenManager, cfg.CookieName, accessService.ResolveRole),
+		RequireAdmin:     auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleAdmin),
+		AuthHandler:      authHandler,
+		ProfileHandler:   profileHandler,
+		AccessHandler:    accessHandler,
+		ShortenerHandler: shortenerHandler,
+		DomainHandler:    domainHandler,
+		AnalyticsHandler: analyticsHandler,
+		APIKeyHandler:    apiKeyHandler,
+		UsageHandler:     usageHandler,
+		WebhookHandler:   webhookHandler,
+		PublicAPIHandler: publicAPIHandler,
+		SystemHandler:    systemHandler,
+		UserAdminHandler: userAdminHandler,
+		LinkModHandler:   linkModHandler,
+		AbuseHandler:     abuseHandler,
+	}, nil
+}
+
+func collectSelfHosts(cfg config.Config) []string {
+	hosts := []string{"localhost:" + cfg.Port, "127.0.0.1:" + cfg.Port}
+	for _, origin := range cfg.CORSAllowedOrigins {
+		if parsed, err := url.Parse(origin); err == nil && parsed.Host != "" {
+			hosts = append(hosts, parsed.Host)
+		}
+	}
+	return hosts
+}

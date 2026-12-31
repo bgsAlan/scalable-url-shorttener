@@ -10,7 +10,7 @@ import (
 
 const maxJSONBodyBytes = 1 << 20 // 1 MiB
 
-type errorResponse struct {
+type ErrorResponse struct {
 	Error  string            `json:"error"`
 	Fields map[string]string `json:"fields,omitempty"`
 }
@@ -22,11 +22,11 @@ func WriteJSON(w http.ResponseWriter, status int, data any) {
 }
 
 func WriteError(w http.ResponseWriter, status int, message string) {
-	WriteJSON(w, status, errorResponse{Error: message})
+	WriteJSON(w, status, ErrorResponse{Error: message})
 }
 
 func WriteValidationError(w http.ResponseWriter, message string, fields map[string]string) {
-	WriteJSON(w, http.StatusBadRequest, errorResponse{
+	WriteJSON(w, http.StatusBadRequest, ErrorResponse{
 		Error:  message,
 		Fields: fields,
 	})

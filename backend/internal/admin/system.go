@@ -3,15 +3,12 @@ package admin
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"scalable-url-shortener/backend/internal/auth"
 	"scalable-url-shortener/backend/internal/httpx"
@@ -73,15 +70,15 @@ type SystemHealth struct {
 }
 
 type SystemService struct {
-	pool      *pgxpool.Pool
+	repo      SystemRepository
 	startedAt time.Time
 	sseCount  func() int
 	logger    *slog.Logger
 }
 
-func NewSystemService(pool *pgxpool.Pool, logger *slog.Logger) *SystemService {
+func NewSystemService(repo SystemRepository, logger *slog.Logger) *SystemService {
 	return &SystemService{
-		pool:      pool,
+		repo:      repo,
 		startedAt: time.Now().UTC(),
 		logger:    logger,
 	}
@@ -102,8 +99,7 @@ func (s *SystemService) RecordAudit(_ context.Context, actorID string, actorRole
 		var actorEmail *string
 		if strings.TrimSpace(actorID) != "" {
 			actorPtr = &actorID
-			var email string
-			if err := s.pool.QueryRow(bg, `SELECT email FROM users WHERE id = $1`, actorID).Scan(&email); err == nil {
+			if email, err := s.repo.FindActorEmail(bg, actorID); err == nil {
 				actorEmail = &email
 			}
 		}
@@ -114,61 +110,14 @@ func (s *SystemService) RecordAudit(_ context.Context, actorID string, actorRole
 		if t := strings.TrimSpace(ip); t != "" {
 			ipPtr = &t
 		}
-		if _, err := s.pool.Exec(bg, `
-			INSERT INTO audit_logs (actor_id, actor_email, actor_role, action, target_type, target_id, details, ip_address)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		`, actorPtr, actorEmail, string(actorRole), action, targetType, targetPtr, detailsJSON, ipPtr); err != nil && s.logger != nil {
+		if err := s.repo.InsertAuditLog(bg, actorPtr, actorEmail, string(actorRole), action, targetType, targetPtr, detailsJSON, ipPtr); err != nil && s.logger != nil {
 			s.logger.Warn("failed to record audit log", "action", action, "error", err)
 		}
 	}()
 }
 
 func (s *SystemService) GetOverview(ctx context.Context) (SystemOverview, error) {
-	var o SystemOverview
-	if err := s.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*)::bigint,
-			COUNT(*) FILTER (WHERE is_suspended = TRUE)::bigint,
-			COUNT(*) FILTER (WHERE role = 'admin')::bigint
-		FROM users
-	`).Scan(&o.TotalUsers, &o.SuspendedUsers, &o.AdminUsers); err != nil {
-		return SystemOverview{}, fmt.Errorf("overview users: %w", err)
-	}
-
-	if err := s.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*)::bigint,
-			COUNT(*) FILTER (WHERE is_blocked = FALSE AND is_active = TRUE AND (expires_at IS NULL OR expires_at > NOW()))::bigint,
-			COUNT(*) FILTER (WHERE is_blocked = TRUE)::bigint,
-			COUNT(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at <= NOW())::bigint,
-			COALESCE(SUM(clicks), 0)::bigint
-		FROM short_urls
-	`).Scan(&o.TotalLinks, &o.ActiveLinks, &o.BlockedLinks, &o.ExpiredLinks, &o.TotalClicks); err != nil {
-		return SystemOverview{}, fmt.Errorf("overview links: %w", err)
-	}
-
-	_ = s.pool.QueryRow(ctx, `
-		SELECT
-			COUNT(*)::bigint,
-			COUNT(*) FILTER (WHERE is_bot = TRUE)::bigint
-		FROM click_events
-		WHERE clicked_at >= NOW() - INTERVAL '24 hours'
-	`).Scan(&o.Clicks24h, &o.BotClicks24h)
-
-	_ = s.pool.QueryRow(ctx, `
-		SELECT COUNT(*)::bigint FROM api_keys
-		WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
-	`).Scan(&o.ActiveAPIKeys)
-
-	_ = s.pool.QueryRow(ctx, `
-		SELECT COUNT(*)::bigint FROM api_usage_logs
-		WHERE requested_at >= NOW() - INTERVAL '24 hours'
-	`).Scan(&o.APIRequests24h)
-
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint FROM webhooks WHERE is_active = TRUE`).Scan(&o.ActiveWebhooks)
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint FROM abuse_reports WHERE status IN ('pending', 'reviewing')`).Scan(&o.PendingAbuseCount)
-
-	return o, nil
+	return s.repo.GetOverview(ctx)
 }
 
 func (s *SystemService) GetTraffic(ctx context.Context, rangePreset string) ([]TrafficPoint, string, error) {
@@ -188,52 +137,24 @@ func (s *SystemService) GetTraffic(ctx context.Context, rangePreset string) ([]T
 		rangePreset = "24h"
 	}
 
-	merged := make(map[string]*TrafficPoint)
-
-	clickQuery := fmt.Sprintf(`
-		SELECT
-			TO_CHAR(DATE_TRUNC('%s', clicked_at AT TIME ZONE 'UTC'), '%s') AS bucket,
-			COUNT(*) FILTER (WHERE is_bot = FALSE)::bigint,
-			COUNT(DISTINCT visitor_hash) FILTER (WHERE is_bot = FALSE)::bigint,
-			COUNT(*) FILTER (WHERE is_bot = TRUE)::bigint
-		FROM click_events
-		WHERE clicked_at >= NOW() - $1::interval
-		GROUP BY DATE_TRUNC('%s', clicked_at AT TIME ZONE 'UTC')
-	`, truncUnit, format, truncUnit)
-	rows, err := s.pool.Query(ctx, clickQuery, interval)
-	if err == nil {
-		for rows.Next() {
-			var b string
-			var c, u, bot int64
-			if rows.Scan(&b, &c, &u, &bot) == nil {
-				merged[b] = &TrafficPoint{Bucket: b, Clicks: c, UniqueVisitors: u, BotClicks: bot}
-			}
+	merged, err := s.repo.GetTrafficClicks(ctx, truncUnit, format, interval)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("system traffic clicks query failed", "error", err)
 		}
-		rows.Close()
+		merged = make(map[string]*TrafficPoint)
 	}
 
-	apiQuery := fmt.Sprintf(`
-		SELECT
-			TO_CHAR(DATE_TRUNC('%s', requested_at AT TIME ZONE 'UTC'), '%s') AS bucket,
-			COUNT(*)::bigint
-		FROM api_usage_logs
-		WHERE requested_at >= NOW() - $1::interval
-		GROUP BY DATE_TRUNC('%s', requested_at AT TIME ZONE 'UTC')
-	`, truncUnit, format, truncUnit)
-	apiRows, err := s.pool.Query(ctx, apiQuery, interval)
-	if err == nil {
-		for apiRows.Next() {
-			var b string
-			var reqs int64
-			if apiRows.Scan(&b, &reqs) == nil {
-				if pt, ok := merged[b]; ok {
-					pt.APIRequests = reqs
-				} else {
-					merged[b] = &TrafficPoint{Bucket: b, APIRequests: reqs}
-				}
-			}
+	apiCounts, err := s.repo.GetTrafficAPIRequests(ctx, truncUnit, format, interval)
+	if err != nil && s.logger != nil {
+		s.logger.Warn("system traffic api query failed", "error", err)
+	}
+	for bucket, reqs := range apiCounts {
+		if pt, ok := merged[bucket]; ok {
+			pt.APIRequests = reqs
+		} else {
+			merged[bucket] = &TrafficPoint{Bucket: bucket, APIRequests: reqs}
 		}
-		apiRows.Close()
 	}
 
 	keys := make([]string, 0, len(merged))
@@ -260,12 +181,10 @@ func sortStrings(items []string) {
 func (s *SystemService) GetHealth(ctx context.Context) SystemHealth {
 	now := time.Now().UTC()
 	pingStart := time.Now()
-	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 
 	dbStatus := "ok"
 	overall := "healthy"
-	if err := s.pool.Ping(pingCtx); err != nil {
+	if err := s.repo.Ping(ctx); err != nil {
 		dbStatus = "down"
 		overall = "degraded"
 	}
@@ -273,7 +192,7 @@ func (s *SystemService) GetHealth(ctx context.Context) SystemHealth {
 
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
-	stat := s.pool.Stat()
+	stat := s.repo.PoolStats()
 	sse := 0
 	if s.sseCount != nil {
 		sse = s.sseCount()
@@ -289,67 +208,21 @@ func (s *SystemService) GetHealth(ctx context.Context) SystemHealth {
 		MemoryAllocMB:   float64(int((float64(mem.Alloc)/1024/1024)*100+0.5)) / 100,
 		MemorySysMB:     float64(int((float64(mem.Sys)/1024/1024)*100+0.5)) / 100,
 		NumCPU:          runtime.NumCPU(),
-		DBOpenConns:     stat.TotalConns(),
-		DBIdleConns:     stat.IdleConns(),
-		DBMaxConns:      stat.MaxConns(),
+		DBOpenConns:     stat.OpenConns,
+		DBIdleConns:     stat.IdleConns,
+		DBMaxConns:      stat.MaxConns,
 		SSESubscribers:  sse,
 		CheckedAt:       now,
 	}
 }
 
 func (s *SystemService) ListAuditLogs(ctx context.Context, action, targetType, search string, limit int) ([]AuditLog, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	conds := make([]string, 0, 3)
-	args := make([]any, 0, 4)
-
-	if t := strings.TrimSpace(action); t != "" {
-		args = append(args, t)
-		conds = append(conds, fmt.Sprintf("action = $%d", len(args)))
-	}
-	if t := strings.TrimSpace(targetType); t != "" {
-		args = append(args, t)
-		conds = append(conds, fmt.Sprintf("target_type = $%d", len(args)))
-	}
-	if t := strings.TrimSpace(search); t != "" {
-		args = append(args, "%"+strings.ToLower(t)+"%")
-		i := len(args)
-		conds = append(conds, fmt.Sprintf("(LOWER(COALESCE(actor_email, '')) LIKE $%d OR LOWER(action) LIKE $%d OR LOWER(COALESCE(target_id, '')) LIKE $%d)", i, i, i))
-	}
-
-	where := ""
-	if len(conds) > 0 {
-		where = " WHERE " + strings.Join(conds, " AND ")
-	}
-	args = append(args, limit)
-	query := fmt.Sprintf(`
-		SELECT id, actor_id, COALESCE(actor_email, ''), actor_role, action, target_type,
-		       COALESCE(target_id, ''), details, COALESCE(ip_address, ''), created_at
-		FROM audit_logs
-		%s
-		ORDER BY created_at DESC
-		LIMIT $%d
-	`, where, len(args))
-
-	rows, err := s.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list audit logs: %w", err)
-	}
-	defer rows.Close()
-
-	out := make([]AuditLog, 0)
-	for rows.Next() {
-		var l AuditLog
-		if err := rows.Scan(
-			&l.ID, &l.ActorID, &l.ActorEmail, &l.ActorRole, &l.Action, &l.TargetType,
-			&l.TargetID, &l.Details, &l.IPAddress, &l.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan audit log: %w", err)
-		}
-		out = append(out, l)
-	}
-	return out, rows.Err()
+	return s.repo.ListAuditLogs(ctx, AuditLogFilter{
+		Action:     action,
+		TargetType: targetType,
+		Search:     search,
+		Limit:      limit,
+	})
 }
 
 type SystemHandler struct {

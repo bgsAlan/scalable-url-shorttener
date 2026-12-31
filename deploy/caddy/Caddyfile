@@ -1,0 +1,39 @@
+{
+    email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+    encode gzip zstd
+
+    # Baseline edge security headers (API also enforces these at the app layer)
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # Block public Prometheus metrics scraping at the edge
+    @metrics path /metrics
+    respond @metrics "Forbidden" 403
+
+    # Dedicated unbuffered SSE streaming endpoint
+    @sse path /api/analytics/stream
+    reverse_proxy @sse api:8080 {
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+
+    # API & short link redirects -> horizontally scaled Go replicas
+    @backend path /api/* /s/*
+    reverse_proxy @backend api:8080 {
+        lb_policy least_conn
+        health_uri /api/health
+        health_interval 10s
+        header_up X-Real-IP {remote_host}
+    }
+
+    # Static Vue SPA frontend
+    reverse_proxy frontend:80
+}

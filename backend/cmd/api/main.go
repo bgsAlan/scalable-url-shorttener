@@ -10,7 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"scalable-url-shortener/backend/internal/analytics"
 	"scalable-url-shortener/backend/internal/app"
+	"scalable-url-shortener/backend/internal/cache"
 	"scalable-url-shortener/backend/internal/config"
 	"scalable-url-shortener/backend/internal/database"
 	"scalable-url-shortener/backend/migrations"
@@ -48,7 +50,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	container, err := app.NewContainer(ctx, cfg, pool, logger)
+	var cacheStore cache.Store
+	if cfg.RedisURL != "" {
+		redisClient, err := cache.NewRedisClient(ctx, cfg.RedisURL)
+		if err != nil {
+			logger.Warn("redis unavailable, continuing without cache", "error", err)
+		} else {
+			defer func() { _ = redisClient.Close() }()
+			cacheStore = cache.NewRedisStore(redisClient, logger)
+			logger.Info("redis cache connected", "ttl", cfg.RedisCacheTTL.String())
+		}
+	}
+
+	analytics.StartRollupWorker(ctx, pool, 5*time.Minute, logger)
+
+	container, err := app.NewContainer(ctx, cfg, pool, logger, cacheStore)
 	if err != nil {
 		logger.Error("failed to wire application dependencies", "error", err)
 		os.Exit(1)

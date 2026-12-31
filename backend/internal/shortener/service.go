@@ -86,6 +86,23 @@ type Service struct {
 	allowLocalhost  bool
 	blockedDomains  map[string]struct{}
 	selfHosts       map[string]struct{}
+	cache           RedirectCache
+	cacheTTL        time.Duration
+	cacheKey        func(domainHost, code string) string
+}
+
+// SetRedirectCache enables fail-open Redis cache-aside for redirect lookups and mutation invalidation.
+func (s *Service) SetRedirectCache(c RedirectCache, ttl time.Duration, keyFn func(domainHost, code string) string) {
+	s.cache = c
+	s.cacheTTL = ttl
+	s.cacheKey = keyFn
+}
+
+func (s *Service) invalidateCache(ctx context.Context, domainHost, code string) {
+	if s.cache == nil || s.cacheKey == nil || strings.TrimSpace(code) == "" {
+		return
+	}
+	s.cache.Delete(ctx, s.cacheKey(domainHost, code))
 }
 
 func NewService(repo Repository, allowSimulation bool) *Service {
@@ -1297,6 +1314,10 @@ func (s *Service) Update(ctx context.Context, actorID string, actorRole auth.Rol
 		updated.Tags = savedTags
 	}
 
+	s.invalidateCache(ctx, item.Domain, item.Code)
+	if updated.Domain != item.Domain || !strings.EqualFold(updated.Code, item.Code) {
+		s.invalidateCache(ctx, updated.Domain, updated.Code)
+	}
 	return updated, nil
 }
 
@@ -1321,7 +1342,12 @@ func (s *Service) SetActive(ctx context.Context, actorID string, actorRole auth.
 		return item, nil
 	}
 
-	return s.repo.SetActive(ctx, item.ID, isActive)
+	updated, err := s.repo.SetActive(ctx, item.ID, isActive)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	s.invalidateCache(ctx, item.Domain, item.Code)
+	return updated, nil
 }
 
 func (s *Service) Delete(ctx context.Context, actorID string, actorRole auth.Role, targetID string) error {
@@ -1341,7 +1367,11 @@ func (s *Service) Delete(ctx context.Context, actorID string, actorRole auth.Rol
 		}
 	}
 
-	return s.repo.DeleteByID(ctx, trimmedID)
+	if err := s.repo.DeleteByID(ctx, trimmedID); err != nil {
+		return err
+	}
+	s.invalidateCache(ctx, item.Domain, item.Code)
+	return nil
 }
 
 func parseSafeTarget(rawURL string) (*url.URL, error) {
@@ -1430,7 +1460,12 @@ func (s *Service) UpdateExpiration(ctx context.Context, actorID string, actorRol
 		}
 	}
 
-	return s.repo.UpdateExpiration(ctx, item.ID, expiresAt)
+	updated, err := s.repo.UpdateExpiration(ctx, item.ID, expiresAt)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	s.invalidateCache(ctx, item.Domain, item.Code)
+	return updated, nil
 }
 
 // ValidateAndHashLinkPassword memvalidasi password link opsional lalu melakukan hash bcrypt.
@@ -1497,7 +1532,12 @@ func (s *Service) UpdatePassword(ctx context.Context, actorID string, actorRole 
 		}
 	}
 
-	return s.repo.UpdatePassword(ctx, item.ID, hash)
+	updated, err := s.repo.UpdatePassword(ctx, item.ID, hash)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	s.invalidateCache(ctx, item.Domain, item.Code)
+	return updated, nil
 }
 
 // UnlockByCode memvalidasi password short URL, menambah jumlah klik secara atomic, lalu mengembalikan URL tujuan.
@@ -1656,7 +1696,12 @@ func (s *Service) UpdateRedirectCode(ctx context.Context, actorID string, actorR
 		}
 	}
 
-	return s.repo.UpdateRedirectCode(ctx, item.ID, normalized)
+	updated, err := s.repo.UpdateRedirectCode(ctx, item.ID, normalized)
+	if err != nil {
+		return ShortURL{}, err
+	}
+	s.invalidateCache(ctx, item.Domain, item.Code)
+	return updated, nil
 }
 
 // ResolveForHead melakukan lookup read-only untuk request HEAD /s/{code} TANPA menambah jumlah klik atau mengubah last_accessed_at.
@@ -1671,14 +1716,32 @@ func (s *Service) ResolveForHeadWithHost(ctx context.Context, code string, host 
 		return ShortURL{}, ErrNotFound
 	}
 
-	domainID, _, err := s.resolveHostDomain(ctx, host)
+	domainID, domainHost, err := s.resolveHostDomain(ctx, host)
 	if err != nil {
 		return ShortURL{}, err
 	}
 
-	item, err := s.repo.FindByCodeInDomain(ctx, normalized, domainID)
-	if err != nil {
-		return ShortURL{}, err
+	var item ShortURL
+	cacheHit := false
+	if s.cache != nil && s.cacheKey != nil {
+		if raw, ok := s.cache.Get(ctx, s.cacheKey(domainHost, normalized)); ok {
+			if cached, valid := fromCachedRedirect(raw); valid {
+				item = cached
+				cacheHit = true
+			}
+		}
+	}
+
+	if !cacheHit {
+		item, err = s.repo.FindByCodeInDomain(ctx, normalized, domainID)
+		if err != nil {
+			return ShortURL{}, err
+		}
+		if s.cache != nil && s.cacheKey != nil {
+			if payload, mErr := toCachedRedirect(item); mErr == nil {
+				s.cache.Set(ctx, s.cacheKey(domainHost, item.Code), payload, s.cacheTTL)
+			}
+		}
 	}
 
 	if item.IsBlocked {
@@ -1717,15 +1780,54 @@ func (s *Service) ResolveForRedirectWithHost(ctx context.Context, code string, h
 		return ShortURL{}, ErrNotFound
 	}
 
-	domainID, _, err := s.resolveHostDomain(ctx, host)
+	domainID, domainHost, err := s.resolveHostDomain(ctx, host)
 	if err != nil {
 		return ShortURL{}, err
+	}
+
+	// Fast cache-aside path for GET redirects; click counter increments asynchronously to keep latency low.
+	if s.cache != nil && s.cacheKey != nil {
+		if raw, ok := s.cache.Get(ctx, s.cacheKey(domainHost, normalized)); ok {
+			if cached, valid := fromCachedRedirect(raw); valid {
+				if cached.IsBlocked {
+					return ShortURL{}, ErrLinkBlocked
+				}
+				if !cached.IsActive {
+					return ShortURL{}, ErrLinkInactive
+				}
+				if IsExpired(cached.ExpiresAt, time.Now().UTC()) {
+					return ShortURL{}, ErrExpired
+				}
+				if cached.HasPassword {
+					return ShortURL{}, ErrPasswordRequired
+				}
+				parsedTarget, pErr := parseSafeTarget(cached.NormalizedURL)
+				if pErr != nil {
+					return ShortURL{}, pErr
+				}
+				cached.NormalizedURL = parsedTarget.String()
+				if cached.RedirectCode == 0 {
+					cached.RedirectCode = DefaultRedirectCode
+				}
+				go func(cCode string, cDomainID string) {
+					bg, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					_, _ = s.repo.ResolveAndIncrementClicksInDomain(bg, cCode, cDomainID)
+				}(cached.Code, domainID)
+				return cached, nil
+			}
+		}
 	}
 
 	item, err := s.repo.ResolveAndIncrementClicksInDomain(ctx, normalized, domainID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			if existing, findErr := s.repo.FindByCodeInDomain(ctx, normalized, domainID); findErr == nil {
+				if s.cache != nil && s.cacheKey != nil {
+					if payload, mErr := toCachedRedirect(existing); mErr == nil {
+						s.cache.Set(ctx, s.cacheKey(domainHost, existing.Code), payload, s.cacheTTL)
+					}
+				}
 				if existing.IsBlocked {
 					return ShortURL{}, ErrLinkBlocked
 				}
@@ -1744,6 +1846,12 @@ func (s *Service) ResolveForRedirectWithHost(ctx context.Context, code string, h
 			}
 		}
 		return ShortURL{}, err
+	}
+
+	if s.cache != nil && s.cacheKey != nil {
+		if payload, mErr := toCachedRedirect(item); mErr == nil {
+			s.cache.Set(ctx, s.cacheKey(domainHost, item.Code), payload, s.cacheTTL)
+		}
 	}
 
 	parsedTarget, err := parseSafeTarget(item.NormalizedURL)

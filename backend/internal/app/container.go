@@ -13,6 +13,7 @@ import (
 	"scalable-url-shortener/backend/internal/admin"
 	"scalable-url-shortener/backend/internal/analytics"
 	"scalable-url-shortener/backend/internal/auth"
+	"scalable-url-shortener/backend/internal/cache"
 	"scalable-url-shortener/backend/internal/config"
 	"scalable-url-shortener/backend/internal/developer"
 	"scalable-url-shortener/backend/internal/domain"
@@ -54,7 +55,12 @@ type Container struct {
 }
 
 // NewContainer wires all repositories, services, cross-module adapters, and HTTP handlers.
-func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger) (*Container, error) {
+// cacheStore is optional; pass nil to run cleanly without Redis caching (fail-open).
+func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger, cacheStore ...cache.Store) (*Container, error) {
+	var redisStore cache.Store
+	if len(cacheStore) > 0 {
+		redisStore = cacheStore[0]
+	}
 	cookieMaxAge := int(cfg.JWTExpiresIn.Seconds())
 	selfHosts := collectSelfHosts(cfg)
 
@@ -108,6 +114,9 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 
 	shortenerService.SetDomainResolver(domainService)
 	shortenerService.SetPublicBaseURL(cfg.PublicBaseURL)
+	if redisStore != nil {
+		shortenerService.SetRedirectCache(redisStore, cfg.RedisCacheTTL, cache.ShortURLKey)
+	}
 
 	// 5. Analytics module
 	analyticsRepo := analytics.NewPostgresRepository(pool)
@@ -148,6 +157,11 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 	linkModRepo := admin.NewPostgresLinkModerationRepository(pool)
 	linkModService := admin.NewLinkModerationService(linkModRepo)
 	linkModService.SetAuditRecorder(systemService.RecordAudit)
+	if redisStore != nil {
+		linkModService.SetCacheInvalidator(func(invCtx context.Context, domainHost, code string) {
+			redisStore.Delete(invCtx, cache.ShortURLKey(domainHost, code))
+		})
+	}
 	linkModHandler := admin.NewLinkModerationHandler(linkModService, logger)
 
 	abuseRepo := admin.NewPostgresAbuseRepository(pool)

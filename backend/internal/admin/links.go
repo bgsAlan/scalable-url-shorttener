@@ -52,7 +52,7 @@ type LinkModerationRepository interface {
 	ListLinks(ctx context.Context, search, status string, page, pageSize int) ([]ModeratedLink, int, ModerationSummary, error)
 	BlockLink(ctx context.Context, linkID, actorID, reason string) (ModeratedLink, error)
 	UnblockLink(ctx context.Context, linkID string) (ModeratedLink, error)
-	DeleteLink(ctx context.Context, linkID string) (string, error)
+	DeleteLink(ctx context.Context, linkID string) (code string, domain string, err error)
 }
 
 type PostgresLinkModerationRepository struct {
@@ -165,18 +165,19 @@ func (r *PostgresLinkModerationRepository) BlockLink(ctx context.Context, linkID
 	}
 	var l ModeratedLink
 	err := r.pool.QueryRow(ctx, `
-		UPDATE short_urls
+		UPDATE short_urls s
 		SET is_blocked = TRUE,
 		    blocked_at = NOW(),
 		    blocked_reason = $2,
 		    blocked_by = $3,
 		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING id, code, original_url, clicks, is_active, is_blocked,
-		          (expires_at IS NOT NULL AND expires_at <= NOW()),
-		          blocked_at, COALESCE(blocked_reason, ''), expires_at, created_at
+		WHERE s.id = $1
+		RETURNING s.id, s.code, COALESCE((SELECT d.domain FROM custom_domains d WHERE d.id = s.domain_id), ''),
+		          s.original_url, s.clicks, s.is_active, s.is_blocked,
+		          (s.expires_at IS NOT NULL AND s.expires_at <= NOW()),
+		          s.blocked_at, COALESCE(s.blocked_reason, ''), s.expires_at, s.created_at
 	`, linkID, reasonPtr, actorPtr).Scan(
-		&l.ID, &l.Code, &l.OriginalURL, &l.Clicks, &l.IsActive, &l.IsBlocked,
+		&l.ID, &l.Code, &l.Domain, &l.OriginalURL, &l.Clicks, &l.IsActive, &l.IsBlocked,
 		&l.IsExpired, &l.BlockedAt, &l.BlockedReason, &l.ExpiresAt, &l.CreatedAt,
 	)
 	if err != nil {
@@ -192,18 +193,19 @@ func (r *PostgresLinkModerationRepository) BlockLink(ctx context.Context, linkID
 func (r *PostgresLinkModerationRepository) UnblockLink(ctx context.Context, linkID string) (ModeratedLink, error) {
 	var l ModeratedLink
 	err := r.pool.QueryRow(ctx, `
-		UPDATE short_urls
+		UPDATE short_urls s
 		SET is_blocked = FALSE,
 		    blocked_at = NULL,
 		    blocked_reason = NULL,
 		    blocked_by = NULL,
 		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING id, code, original_url, clicks, is_active, is_blocked,
-		          (expires_at IS NOT NULL AND expires_at <= NOW()),
-		          blocked_at, COALESCE(blocked_reason, ''), expires_at, created_at
+		WHERE s.id = $1
+		RETURNING s.id, s.code, COALESCE((SELECT d.domain FROM custom_domains d WHERE d.id = s.domain_id), ''),
+		          s.original_url, s.clicks, s.is_active, s.is_blocked,
+		          (s.expires_at IS NOT NULL AND s.expires_at <= NOW()),
+		          s.blocked_at, COALESCE(s.blocked_reason, ''), s.expires_at, s.created_at
 	`, linkID).Scan(
-		&l.ID, &l.Code, &l.OriginalURL, &l.Clicks, &l.IsActive, &l.IsBlocked,
+		&l.ID, &l.Code, &l.Domain, &l.OriginalURL, &l.Clicks, &l.IsActive, &l.IsBlocked,
 		&l.IsExpired, &l.BlockedAt, &l.BlockedReason, &l.ExpiresAt, &l.CreatedAt,
 	)
 	if err != nil {
@@ -216,22 +218,27 @@ func (r *PostgresLinkModerationRepository) UnblockLink(ctx context.Context, link
 	return l, nil
 }
 
-func (r *PostgresLinkModerationRepository) DeleteLink(ctx context.Context, linkID string) (string, error) {
-	var code string
-	err := r.pool.QueryRow(ctx, `DELETE FROM short_urls WHERE id = $1 RETURNING code`, linkID).Scan(&code)
+func (r *PostgresLinkModerationRepository) DeleteLink(ctx context.Context, linkID string) (string, string, error) {
+	var code, domain string
+	err := r.pool.QueryRow(ctx, `
+		DELETE FROM short_urls s
+		WHERE s.id = $1
+		RETURNING s.code, COALESCE((SELECT d.domain FROM custom_domains d WHERE d.id = s.domain_id), '')
+	`, linkID).Scan(&code, &domain)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "22P02") {
-			return "", ErrLinkNotFound
+			return "", "", ErrLinkNotFound
 		}
-		return "", err
+		return "", "", err
 	}
-	return code, nil
+	return code, domain, nil
 }
 
 type LinkModerationService struct {
-	repo  LinkModerationRepository
-	audit AuditRecorder
+	repo         LinkModerationRepository
+	audit        AuditRecorder
+	onInvalidate func(ctx context.Context, domainHost, code string)
 }
 
 func NewLinkModerationService(repo LinkModerationRepository) *LinkModerationService {
@@ -240,6 +247,16 @@ func NewLinkModerationService(repo LinkModerationRepository) *LinkModerationServ
 
 func (s *LinkModerationService) SetAuditRecorder(fn AuditRecorder) {
 	s.audit = fn
+}
+
+func (s *LinkModerationService) SetCacheInvalidator(fn func(ctx context.Context, domainHost, code string)) {
+	s.onInvalidate = fn
+}
+
+func (s *LinkModerationService) invalidate(ctx context.Context, domainHost, code string) {
+	if s.onInvalidate != nil && strings.TrimSpace(code) != "" {
+		s.onInvalidate(ctx, domainHost, code)
+	}
 }
 
 func (s *LinkModerationService) List(ctx context.Context, search, status string, page, pageSize int) ([]ModeratedLink, int, ModerationSummary, error) {
@@ -258,6 +275,7 @@ func (s *LinkModerationService) Block(ctx context.Context, actorID string, actor
 	if err != nil {
 		return ModeratedLink{}, err
 	}
+	s.invalidate(ctx, l.Domain, l.Code)
 	if s.audit != nil {
 		s.audit(ctx, actorID, actorRole, "link.block", "short_url", l.ID, map[string]any{
 			"code":   l.Code,
@@ -272,6 +290,7 @@ func (s *LinkModerationService) Unblock(ctx context.Context, actorID string, act
 	if err != nil {
 		return ModeratedLink{}, err
 	}
+	s.invalidate(ctx, l.Domain, l.Code)
 	if s.audit != nil {
 		s.audit(ctx, actorID, actorRole, "link.unblock", "short_url", l.ID, map[string]any{"code": l.Code}, ip)
 	}
@@ -279,10 +298,11 @@ func (s *LinkModerationService) Unblock(ctx context.Context, actorID string, act
 }
 
 func (s *LinkModerationService) Remove(ctx context.Context, actorID string, actorRole auth.Role, linkID, ip string) error {
-	code, err := s.repo.DeleteLink(ctx, strings.TrimSpace(linkID))
+	code, domain, err := s.repo.DeleteLink(ctx, strings.TrimSpace(linkID))
 	if err != nil {
 		return err
 	}
+	s.invalidate(ctx, domain, code)
 	if s.audit != nil {
 		s.audit(ctx, actorID, actorRole, "link.remove", "short_url", linkID, map[string]any{"code": code}, ip)
 	}

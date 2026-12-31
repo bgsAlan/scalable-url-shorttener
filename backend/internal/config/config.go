@@ -11,19 +11,21 @@ import (
 )
 
 type Config struct {
-	AppEnv             string
-	Port               string
-	PublicBaseURL      string
-	DatabaseURL        string
+	AppEnv              string
+	Port                string
+	PublicBaseURL       string
+	DatabaseURL         string
 	JWTSecret           string
 	JWTIssuer           string
 	JWTExpiresIn        time.Duration
 	RefreshTokenTTL     time.Duration
+	RedisURL            string
+	RedisCacheTTL       time.Duration
 	AnalyticsHashSalt   string
 	BlockedDomains      []string
 	CookieName          string
-	CookieSecure       bool
-	CORSAllowedOrigins []string
+	CookieSecure        bool
+	CORSAllowedOrigins  []string
 	AdminEmails         []string
 	DBMaxConns          int32
 	DBMinConns          int32
@@ -78,6 +80,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	redisCacheTTL, err := parseDurationEnv("REDIS_CACHE_TTL", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
 	port := getEnv("PORT", "8080")
 	cfg := Config{
 		AppEnv:              appEnv,
@@ -102,6 +109,8 @@ func Load() (Config, error) {
 		ReadTimeout:         10 * time.Second,
 		WriteTimeout:        15 * time.Second,
 		IdleTimeout:         60 * time.Second,
+		RedisURL:            strings.TrimSpace(os.Getenv("REDIS_URL")),
+		RedisCacheTTL:       redisCacheTTL,
 	}
 
 	if cfg.JWTSecret == "" {

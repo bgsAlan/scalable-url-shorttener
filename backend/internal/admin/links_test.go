@@ -48,25 +48,29 @@ func (m *memLinkModRepo) UnblockLink(_ context.Context, id string) (ModeratedLin
 	return l, nil
 }
 
-func (m *memLinkModRepo) DeleteLink(_ context.Context, id string) (string, error) {
+func (m *memLinkModRepo) DeleteLink(_ context.Context, id string) (string, string, error) {
 	l, ok := m.links[id]
 	if !ok {
-		return "", ErrLinkNotFound
+		return "", "", ErrLinkNotFound
 	}
 	delete(m.links, id)
-	return l.Code, nil
+	return l.Code, l.Domain, nil
 }
 
 func TestLinkModerationFlow(t *testing.T) {
 	repo := &memLinkModRepo{
 		links: map[string]ModeratedLink{
-			"l1": {ID: "l1", Code: "bad123", OriginalURL: "http://evil.example", IsActive: true},
+			"l1": {ID: "l1", Code: "bad123", Domain: "go.example.com", OriginalURL: "http://evil.example", IsActive: true},
 		},
 	}
 	svc := NewLinkModerationService(repo)
 	var actions []string
+	var invalidated []string
 	svc.SetAuditRecorder(func(_ context.Context, _ string, _ auth.Role, action, _, _ string, _ map[string]any, _ string) {
 		actions = append(actions, action)
+	})
+	svc.SetCacheInvalidator(func(_ context.Context, domain, code string) {
+		invalidated = append(invalidated, domain+":"+code)
 	})
 
 	blocked, err := svc.Block(context.Background(), "admin-1", auth.RoleAdmin, "l1", "malware", "1.2.3.4")
@@ -82,5 +86,8 @@ func TestLinkModerationFlow(t *testing.T) {
 	}
 	if len(actions) != 3 || actions[0] != "link.block" || actions[1] != "link.unblock" || actions[2] != "link.remove" {
 		t.Fatalf("unexpected audit actions: %+v", actions)
+	}
+	if len(invalidated) != 3 || invalidated[0] != "go.example.com:bad123" {
+		t.Fatalf("expected cache invalidation on block/unblock/remove, got %+v", invalidated)
 	}
 }

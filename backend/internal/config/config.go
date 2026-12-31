@@ -21,10 +21,15 @@ type Config struct {
 	CookieName         string
 	CookieSecure       bool
 	CORSAllowedOrigins []string
-	AdminEmails        []string
-	ReadTimeout        time.Duration
-	WriteTimeout       time.Duration
-	IdleTimeout        time.Duration
+	AdminEmails         []string
+	DBMaxConns          int32
+	DBMinConns          int32
+	DBMaxConnLifetime   time.Duration
+	DBMaxConnIdleTime   time.Duration
+	DBHealthCheckPeriod time.Duration
+	ReadTimeout         time.Duration
+	WriteTimeout        time.Duration
+	IdleTimeout         time.Duration
 }
 
 func Load() (Config, error) {
@@ -44,22 +49,48 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	dbMaxConns, err := parseInt32Env("DB_MAX_CONNS", 25)
+	if err != nil {
+		return Config{}, err
+	}
+	dbMinConns, err := parseInt32Env("DB_MIN_CONNS", 2)
+	if err != nil {
+		return Config{}, err
+	}
+	dbMaxConnLifetime, err := parseDurationEnv("DB_MAX_CONN_LIFETIME", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	dbMaxConnIdleTime, err := parseDurationEnv("DB_MAX_CONN_IDLE_TIME", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	dbHealthCheckPeriod, err := parseDurationEnv("DB_HEALTH_CHECK_PERIOD", 1*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
 	port := getEnv("PORT", "8080")
 	cfg := Config{
-		AppEnv:             appEnv,
-		Port:               port,
-		PublicBaseURL:      strings.TrimRight(getEnv("PUBLIC_BASE_URL", "http://localhost:"+port), "/"),
-		DatabaseURL:        getEnv("DATABASE_URL", "postgres://app_user:dev_secret_change_me@localhost:5432/urlshortener?sslmode=disable"),
-		JWTSecret:          os.Getenv("JWT_SECRET"),
-		JWTIssuer:          getEnv("JWT_ISSUER", "scalable-url-shortener"),
-		JWTExpiresIn:       jwtExpiresIn,
-		CookieName:         "access_token",
-		CookieSecure:       cookieSecure,
-		CORSAllowedOrigins: parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:5173"}),
-		AdminEmails:        parseLowerCSVEnv("ADMIN_EMAILS"),
-		ReadTimeout:        10 * time.Second,
-		WriteTimeout:       15 * time.Second,
-		IdleTimeout:        60 * time.Second,
+		AppEnv:              appEnv,
+		Port:                port,
+		PublicBaseURL:       strings.TrimRight(getEnv("PUBLIC_BASE_URL", "http://localhost:"+port), "/"),
+		DatabaseURL:         getEnv("DATABASE_URL", "postgres://app_user:dev_secret_change_me@localhost:5432/urlshortener?sslmode=disable"),
+		JWTSecret:           os.Getenv("JWT_SECRET"),
+		JWTIssuer:           getEnv("JWT_ISSUER", "scalable-url-shortener"),
+		JWTExpiresIn:        jwtExpiresIn,
+		CookieName:          "access_token",
+		CookieSecure:        cookieSecure,
+		CORSAllowedOrigins:  parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:5173"}),
+		AdminEmails:         parseLowerCSVEnv("ADMIN_EMAILS"),
+		DBMaxConns:          dbMaxConns,
+		DBMinConns:          dbMinConns,
+		DBMaxConnLifetime:   dbMaxConnLifetime,
+		DBMaxConnIdleTime:   dbMaxConnIdleTime,
+		DBHealthCheckPeriod: dbHealthCheckPeriod,
+		ReadTimeout:         10 * time.Second,
+		WriteTimeout:        15 * time.Second,
+		IdleTimeout:         60 * time.Second,
 	}
 
 	if cfg.JWTSecret == "" {
@@ -96,6 +127,30 @@ func parseBoolEnv(key string, fallback bool) (bool, error) {
 	parsed, err := strconv.ParseBool(strings.TrimSpace(val))
 	if err != nil {
 		return false, fmt.Errorf("%s must be a boolean: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func parseInt32Env(key string, fallback int32) (int32, error) {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(val), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	}
+	return int32(parsed), nil
+}
+
+func parseDurationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	val, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(strings.TrimSpace(val))
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration (e.g. 5m)", key)
 	}
 	return parsed, nil
 }

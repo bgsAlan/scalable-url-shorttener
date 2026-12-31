@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -40,10 +42,13 @@ func (m *TokenManager) Generate(user User) (string, error) {
 	if !IsValidAccountRole(role) {
 		role = RoleUser
 	}
+	jtiBuf := make([]byte, 16)
+	_, _ = rand.Read(jtiBuf)
 	claims := Claims{
 		Username: user.Username,
 		Role:     role,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        hex.EncodeToString(jtiBuf),
 			Subject:   user.ID,
 			Issuer:    m.issuer,
 			IssuedAt:  jwt.NewNumericDate(now),

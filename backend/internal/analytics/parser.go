@@ -1,6 +1,7 @@
 package analytics
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"net"
@@ -157,9 +158,21 @@ func ParseUserAgent(userAgent string) (deviceType, browser, os string) {
 }
 
 // ComputeVisitorHash builds a privacy-safe daily visitor fingerprint (no raw IP is stored).
+// Prefer ComputeVisitorHashWithSecret when a server secret is configured.
 func ComputeVisitorHash(clientIP, userAgent string, clickedAt time.Time) string {
+	return ComputeVisitorHashWithSecret(clientIP, userAgent, clickedAt, "")
+}
+
+// ComputeVisitorHashWithSecret computes a keyed HMAC-SHA256 daily fingerprint so raw IPs cannot be
+// brute-forced offline from a leaked database snapshot.
+func ComputeVisitorHashWithSecret(clientIP, userAgent string, clickedAt time.Time, secret string) string {
 	day := clickedAt.UTC().Format("2006-01-02")
 	raw := day + "|" + strings.TrimSpace(clientIP) + "|" + strings.TrimSpace(userAgent)
+	if strings.TrimSpace(secret) != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(raw))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }

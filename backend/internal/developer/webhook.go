@@ -13,8 +13,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -263,11 +265,77 @@ func (r *PostgresWebhookRepository) ListDeliveries(ctx context.Context, webhookI
 	return out, rows.Err()
 }
 
-// SignWebhookPayload computes the HMAC-SHA256 hex digest formatted as "sha256=<hex>".
+// SignWebhookPayload computes the legacy HMAC-SHA256 hex digest formatted as "sha256=<hex>".
 func SignWebhookPayload(secret string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// SignWebhookPayloadAt computes a replay-resistant HMAC-SHA256 digest over "<timestamp>.<body>".
+func SignWebhookPayloadAt(secret string, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+var webhookCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isBlockedWebhookIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		webhookCGNATPrefix.Contains(addr)
+}
+
+func safeWebhookDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, ErrWebhookURLUnsafe
+	}
+	lowerHost := strings.ToLower(strings.TrimSpace(host))
+	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".local") {
+		return nil, ErrWebhookURLUnsafe
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, ErrWebhookURLUnsafe
+	}
+	for _, ipAddr := range ips {
+		if isBlockedWebhookIP(ipAddr.IP) {
+			return nil, ErrWebhookURLUnsafe
+		}
+	}
+
+	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: -1}
+	var lastErr error
+	for _, ipAddr := range ips {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrWebhookURLUnsafe
 }
 
 func generateWebhookSecret() (string, error) {
@@ -289,7 +357,7 @@ func validateWebhookURL(raw string) (string, error) {
 		return "", ErrWebhookURLUnsafe
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if isBlockedWebhookIP(ip) {
 			return "", ErrWebhookURLUnsafe
 		}
 	}
@@ -328,10 +396,17 @@ type WebhookService struct {
 }
 
 func NewWebhookService(repo WebhookRepository, logger *slog.Logger) *WebhookService {
+	transport := &http.Transport{
+		Proxy:               nil,
+		DialContext:         safeWebhookDialContext,
+		TLSHandshakeTimeout: 4 * time.Second,
+		DisableKeepAlives:   true,
+	}
 	return &WebhookService{
 		repo: repo,
 		client: &http.Client{
-			Timeout: 5 * time.Second,
+			Timeout:   5 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -483,10 +558,12 @@ func (s *WebhookService) deliver(ctx context.Context, wh Webhook, eventType stri
 		saved, _ := s.repo.RecordDelivery(ctx, delivery)
 		return saved
 	}
+	ts := strconv.FormatInt(now.Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "Ringkas-Webhook/1.0")
 	req.Header.Set("X-Ringkas-Event", eventType)
-	req.Header.Set("X-Ringkas-Signature", SignWebhookPayload(wh.Secret, body))
+	req.Header.Set("X-Ringkas-Timestamp", ts)
+	req.Header.Set("X-Ringkas-Signature", SignWebhookPayloadAt(wh.Secret, ts, body))
 
 	start := time.Now()
 	resp, err := s.client.Do(req)

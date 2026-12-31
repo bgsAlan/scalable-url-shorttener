@@ -16,6 +16,7 @@ import (
 	"scalable-url-shortener/backend/internal/config"
 	"scalable-url-shortener/backend/internal/developer"
 	"scalable-url-shortener/backend/internal/domain"
+	"scalable-url-shortener/backend/internal/httpx"
 	"scalable-url-shortener/backend/internal/profile"
 	"scalable-url-shortener/backend/internal/shortener"
 )
@@ -29,10 +30,11 @@ type Container struct {
 	Logger *slog.Logger
 	PingDB DBPinger
 
-	// Auth middleware chains
+	// Auth middleware chains & IP rate limiter
 	RequireAuth  func(http.Handler) http.Handler
 	OptionalAuth func(http.Handler) http.Handler
 	RequireAdmin func(http.Handler) http.Handler
+	IPRateLimit  *httpx.IPRateLimiter
 
 	// Handlers grouped by module
 	AuthHandler      *auth.Handler
@@ -67,6 +69,9 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 		authService.SetBootstrapAdminEmails(cfg.AdminEmails)
 	}
 	authHandler := auth.NewHandler(authService, logger, cfg.CookieName, cfg.CookieSecure, cookieMaxAge)
+	refreshRepo := auth.NewPostgresRefreshTokenRepository(pool)
+	refreshService := auth.NewRefreshService(refreshRepo, userRepo, tokenManager, cfg.RefreshTokenTTL)
+	authHandler.SetRefreshService(refreshService)
 
 	// 2. Profile module
 	profileRepo := profile.NewPostgresRepository(pool)
@@ -92,6 +97,9 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 	shortenerRepo := shortener.NewPostgresRepository(pool)
 	shortenerService := shortener.NewService(shortenerRepo, cfg.AppEnv != "production")
 	shortenerService.SetSelfHosts(selfHosts...)
+	if len(cfg.BlockedDomains) > 0 {
+		shortenerService.SetBlockedDomains(cfg.BlockedDomains...)
+	}
 
 	domainRepo := domain.NewPostgresRepository(pool)
 	domainService := domain.NewService(domainRepo)
@@ -105,6 +113,11 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 	analyticsRepo := analytics.NewPostgresRepository(pool)
 	analyticsHub := analytics.NewHub()
 	analyticsService := analytics.NewService(analyticsRepo, analyticsHub)
+	hashSalt := cfg.AnalyticsHashSalt
+	if hashSalt == "" {
+		hashSalt = cfg.JWTSecret
+	}
+	analyticsService.SetVisitorHashSecret(hashSalt)
 	analyticsService.SetLinkLookup(makeLinkLookupAdapter(shortenerRepo))
 	analyticsHandler := analytics.NewHandler(analyticsService, logger)
 
@@ -168,6 +181,7 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 		RequireAuth:      auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleUser, auth.RoleAdmin),
 		OptionalAuth:     auth.OptionalAuth(tokenManager, cfg.CookieName, accessService.ResolveRole),
 		RequireAdmin:     auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleAdmin),
+		IPRateLimit:      httpx.NewIPRateLimiter(),
 		AuthHandler:      authHandler,
 		ProfileHandler:   profileHandler,
 		AccessHandler:    accessHandler,

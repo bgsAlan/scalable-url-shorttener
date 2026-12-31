@@ -1,6 +1,7 @@
 package developer
 
 import (
+	"net"
 	"strings"
 	"testing"
 )
@@ -34,5 +35,18 @@ func TestWebhookValidationAndSignature(t *testing.T) {
 	sig := SignWebhookPayload("whsec_test", []byte(`{"event":"link.created"}`))
 	if !strings.HasPrefix(sig, "sha256=") || len(sig) != len("sha256=")+64 {
 		t.Fatalf("unexpected signature format: %q", sig)
+	}
+	sigTs1 := SignWebhookPayloadAt("whsec_test", "1700000001", []byte(`{"event":"link.created"}`))
+	sigTs2 := SignWebhookPayloadAt("whsec_test", "1700000002", []byte(`{"event":"link.created"}`))
+	if !strings.HasPrefix(sigTs1, "sha256=") || sigTs1 == sigTs2 || sigTs1 == sig {
+		t.Fatalf("expected distinct timestamped signatures, got %q vs %q", sigTs1, sigTs2)
+	}
+	for _, ipStr := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1"} {
+		if !isBlockedWebhookIP(net.ParseIP(ipStr)) {
+			t.Fatalf("expected webhook IP %s to be blocked", ipStr)
+		}
+	}
+	if isBlockedWebhookIP(net.ParseIP("93.184.216.34")) {
+		t.Fatal("expected public webhook IP to be allowed")
 	}
 }

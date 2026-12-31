@@ -15,10 +15,13 @@ type Config struct {
 	Port               string
 	PublicBaseURL      string
 	DatabaseURL        string
-	JWTSecret          string
-	JWTIssuer          string
-	JWTExpiresIn       time.Duration
-	CookieName         string
+	JWTSecret           string
+	JWTIssuer           string
+	JWTExpiresIn        time.Duration
+	RefreshTokenTTL     time.Duration
+	AnalyticsHashSalt   string
+	BlockedDomains      []string
+	CookieName          string
 	CookieSecure       bool
 	CORSAllowedOrigins []string
 	AdminEmails         []string
@@ -42,6 +45,11 @@ func Load() (Config, error) {
 	jwtExpiresIn, err := time.ParseDuration(getEnv("JWT_EXPIRES_IN", "24h"))
 	if err != nil || jwtExpiresIn <= 0 {
 		return Config{}, errors.New("JWT_EXPIRES_IN must be a positive duration (e.g. 24h)")
+	}
+
+	refreshTTL, err := parseDurationEnv("REFRESH_TOKEN_EXPIRES_IN", 7*24*time.Hour)
+	if err != nil {
+		return Config{}, err
 	}
 
 	cookieSecure, err := parseBoolEnv("COOKIE_SECURE", appEnv == "production")
@@ -79,6 +87,9 @@ func Load() (Config, error) {
 		JWTSecret:           os.Getenv("JWT_SECRET"),
 		JWTIssuer:           getEnv("JWT_ISSUER", "scalable-url-shortener"),
 		JWTExpiresIn:        jwtExpiresIn,
+		RefreshTokenTTL:     refreshTTL,
+		AnalyticsHashSalt:   strings.TrimSpace(os.Getenv("ANALYTICS_HASH_SALT")),
+		BlockedDomains:      parseLowerCSVEnv("BLOCKED_DOMAINS"),
 		CookieName:          "access_token",
 		CookieSecure:        cookieSecure,
 		CORSAllowedOrigins:  parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:5173"}),

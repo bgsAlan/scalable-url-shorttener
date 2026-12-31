@@ -246,6 +246,11 @@ func TestVisitorHashPrivacyAndHubScoping(t *testing.T) {
 	if strings.Contains(h1, "203.0.113.10") {
 		t.Fatal("visitor hash must not contain raw IP")
 	}
+	keyed1 := ComputeVisitorHashWithSecret("203.0.113.10", "Chrome", day1, "server-secret-a")
+	keyed2 := ComputeVisitorHashWithSecret("203.0.113.10", "Chrome", day1, "server-secret-b")
+	if keyed1 == h1 || keyed1 == keyed2 {
+		t.Fatal("expected keyed HMAC visitor hash to differ from unkeyed and other secret")
+	}
 
 	hub := NewHub()
 	user1Ch, unsub1 := hub.Subscribe("user-1", false, "")

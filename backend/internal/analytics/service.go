@@ -14,9 +14,10 @@ import (
 )
 
 type Service struct {
-	repo       Repository
-	hub        *Hub
-	linkLookup func(ctx context.Context, linkID string) (LinkInfo, error)
+	repo              Repository
+	hub               *Hub
+	visitorHashSecret string
+	linkLookup        func(ctx context.Context, linkID string) (LinkInfo, error)
 }
 
 func NewService(repo Repository, hub *Hub) *Service {
@@ -27,6 +28,11 @@ func NewService(repo Repository, hub *Hub) *Service {
 		repo: repo,
 		hub:  hub,
 	}
+}
+
+// SetVisitorHashSecret configures the server-side HMAC key used to anonymize visitor fingerprints.
+func (s *Service) SetVisitorHashSecret(secret string) {
+	s.visitorHashSecret = strings.TrimSpace(secret)
 }
 
 func (s *Service) SetLinkLookup(fn func(ctx context.Context, linkID string) (LinkInfo, error)) {
@@ -50,7 +56,7 @@ func (s *Service) RecordClick(ctx context.Context, input RecordInput) (ClickEven
 	refURL, refHost := ParseReferrer(input.Referrer)
 	utm := ExtractUTM(input.RawQuery, input.DestinationURL)
 	trafficSource := ClassifyTrafficSource(refHost, utm)
-	visitorHash := ComputeVisitorHash(input.ClientIP, input.UserAgent, clickedAt)
+	visitorHash := ComputeVisitorHashWithSecret(input.ClientIP, input.UserAgent, clickedAt, s.visitorHashSecret)
 	status := input.RedirectStatus
 	if status == 0 {
 		status = 302

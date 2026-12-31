@@ -2,6 +2,7 @@ package app
 
 import (
 	"net/http"
+	"time"
 
 	"scalable-url-shortener/backend/internal/developer"
 	"scalable-url-shortener/backend/internal/httpx"
@@ -41,6 +42,7 @@ func RouteManifest() []RouteEntry {
 		// Auth
 		{Method: http.MethodPost, Path: "/api/auth/register", Module: "auth", Auth: AuthPublic},
 		{Method: http.MethodPost, Path: "/api/auth/login", Module: "auth", Auth: AuthPublic},
+		{Method: http.MethodPost, Path: "/api/auth/refresh", Module: "auth", Auth: AuthPublic},
 		{Method: http.MethodPost, Path: "/api/auth/logout", Module: "auth", Auth: AuthPublic},
 		{Method: http.MethodGet, Path: "/api/auth/me", Module: "auth", Auth: AuthRequired},
 
@@ -154,9 +156,18 @@ func NewRouter(c *Container) http.Handler {
 
 	return httpx.Recover(c.Logger)(
 		httpx.RequestLogger(c.Logger)(
-			httpx.CORS(c.Config.CORSAllowedOrigins)(mux),
+			httpx.SecurityHeaders(c.Config.AppEnv == "production")(
+				httpx.CORS(c.Config.CORSAllowedOrigins)(mux),
+			),
 		),
 	)
+}
+
+func (c *Container) limitIP(scope string, limit int, window time.Duration, h http.Handler) http.Handler {
+	if c.IPRateLimit == nil {
+		return h
+	}
+	return c.IPRateLimit.Middleware(scope, limit, window, h)
 }
 
 func (c *Container) registerSystemRoutes(mux *http.ServeMux) {
@@ -175,8 +186,9 @@ func (c *Container) healthHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Container) registerAuthRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/auth/register", c.AuthHandler.Register)
-	mux.HandleFunc("POST /api/auth/login", c.AuthHandler.Login)
+	mux.Handle("POST /api/auth/register", c.limitIP("auth_register", 5, time.Minute, http.HandlerFunc(c.AuthHandler.Register)))
+	mux.Handle("POST /api/auth/login", c.limitIP("auth_login", 10, time.Minute, http.HandlerFunc(c.AuthHandler.Login)))
+	mux.Handle("POST /api/auth/refresh", c.limitIP("auth_refresh", 20, time.Minute, http.HandlerFunc(c.AuthHandler.Refresh)))
 	mux.HandleFunc("POST /api/auth/logout", c.AuthHandler.Logout)
 	mux.Handle("GET /api/auth/me", c.RequireAuth(http.HandlerFunc(c.AuthHandler.Me)))
 }
@@ -196,7 +208,7 @@ func (c *Container) registerAccessRoutes(mux *http.ServeMux) {
 }
 
 func (c *Container) registerShortenerRoutes(mux *http.ServeMux) {
-	mux.Handle("POST /api/urls", c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.Create)))
+	mux.Handle("POST /api/urls", c.limitIP("url_create", 20, time.Minute, c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.Create))))
 	mux.Handle("GET /api/urls/check", c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.CheckAlias)))
 	mux.Handle("GET /api/urls/generate", c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.GenerateCode)))
 	mux.Handle("GET /api/urls/quota", c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.Quota)))
@@ -211,10 +223,10 @@ func (c *Container) registerShortenerRoutes(mux *http.ServeMux) {
 	mux.Handle("PUT /api/urls/{id}/expiration", c.RequireAuth(http.HandlerFunc(c.ShortenerHandler.UpdateExpiration)))
 	mux.Handle("PUT /api/urls/{id}/password", c.RequireAuth(http.HandlerFunc(c.ShortenerHandler.UpdatePassword)))
 	mux.Handle("PUT /api/urls/{id}/redirect-code", c.RequireAuth(http.HandlerFunc(c.ShortenerHandler.UpdateRedirectCode)))
-	mux.Handle("POST /api/urls/{code}/unlock", c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.Unlock)))
+	mux.Handle("POST /api/urls/{code}/unlock", c.limitIP("url_unlock", 10, time.Minute, c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.Unlock))))
 	mux.Handle("DELETE /api/urls/{id}", c.RequireAuth(http.HandlerFunc(c.ShortenerHandler.Delete)))
 	mux.HandleFunc("GET /s/{code}", c.ShortenerHandler.Redirect)
-	mux.HandleFunc("POST /s/{code}", c.ShortenerHandler.UnlockFormSubmit)
+	mux.Handle("POST /s/{code}", c.limitIP("url_unlock_form", 10, time.Minute, http.HandlerFunc(c.ShortenerHandler.UnlockFormSubmit)))
 	mux.Handle("POST /api/urls/bulk", c.RequireAuth(http.HandlerFunc(c.ShortenerHandler.BulkCreate)))
 	mux.Handle("GET /api/urls/qr/{code}", c.OptionalAuth(http.HandlerFunc(c.ShortenerHandler.QRByCode)))
 	mux.Handle("GET /api/urls/qr/id/{id}", c.RequireAuth(http.HandlerFunc(c.ShortenerHandler.QRByID)))
@@ -264,7 +276,7 @@ func (c *Container) registerPublicAPIRoutes(mux *http.ServeMux) {
 }
 
 func (c *Container) registerAdminRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/abuse/reports", c.AbuseHandler.Submit)
+	mux.Handle("POST /api/abuse/reports", c.limitIP("abuse_report", 5, time.Minute, http.HandlerFunc(c.AbuseHandler.Submit)))
 	mux.Handle("GET /api/admin/users/directory", c.RequireAdmin(http.HandlerFunc(c.UserAdminHandler.List)))
 	mux.Handle("POST /api/admin/users/{id}/suspend", c.RequireAdmin(http.HandlerFunc(c.UserAdminHandler.Suspend)))
 	mux.Handle("POST /api/admin/users/{id}/restore", c.RequireAdmin(http.HandlerFunc(c.UserAdminHandler.Restore)))

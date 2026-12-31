@@ -83,6 +83,8 @@ type Service struct {
 	clickRecorder   ClickRecorder
 	publicBaseURL   string
 	allowSimulation bool
+	allowLocalhost  bool
+	blockedDomains  map[string]struct{}
 	selfHosts       map[string]struct{}
 }
 
@@ -92,8 +94,19 @@ func NewService(repo Repository, allowSimulation bool) *Service {
 		checker:         NewHTTPLinkChecker(DefaultStatusTimeout),
 		publicBaseURL:   "http://localhost:8080",
 		allowSimulation: allowSimulation,
+		allowLocalhost:  allowSimulation,
 		selfHosts:       make(map[string]struct{}),
 	}
+}
+
+// SetBlockedDomains configures additional malicious/disallowed destination domains (including subdomains).
+func (s *Service) SetBlockedDomains(domains ...string) {
+	s.blockedDomains = normalizeBlockedDomains(domains)
+}
+
+// SetAllowLocalhost controls whether localhost/private-IP destination URLs are permitted (typically true in dev/tests).
+func (s *Service) SetAllowLocalhost(allow bool) {
+	s.allowLocalhost = allow
 }
 
 func (s *Service) SetLinkChecker(checker LinkChecker) {
@@ -244,6 +257,9 @@ func (s *Service) ValidateOriginalURL(raw string, requestHost string) (string, e
 	host := parsed.Hostname()
 	if !hasValidHostname(host) {
 		return "", errors.New("Nama domain pada URL tidak valid.")
+	}
+	if err := CheckURLSafety(parsed, s.allowLocalhost, s.blockedDomains); err != nil {
+		return "", err
 	}
 
 	// Prevent self-looping back to this shortener's /s/ path

@@ -31,7 +31,7 @@ type UserStatusChecker func(ctx context.Context, userID string) (auth.Role, bool
 
 // UsageMiddlewareHook enforces rate limits/quotas and records usage metrics.
 type UsageMiddlewareHook interface {
-	CheckLimit(ctx context.Context, key APIKey) (allowed bool, retryAfterSec int, remainingDay int, reason string, err error)
+	CheckLimit(ctx context.Context, key APIKey, ownerRole auth.Role) (allowed bool, retryAfterSec int, remainingDay int, reason string, err error)
 	RecordAsync(key APIKey, method, path string, statusCode int, latencyMs int, ipAddress string)
 }
 
@@ -166,7 +166,7 @@ func (h *PublicAPIHandler) RequireAPIKey(requiredScope string, next http.Handler
 		}
 
 		if h.usageHook != nil {
-			allowed, retryAfter, remainingDay, reason, err := h.usageHook.CheckLimit(r.Context(), key)
+			allowed, retryAfter, remainingDay, reason, err := h.usageHook.CheckLimit(r.Context(), key, role)
 			if err != nil {
 				h.logger.Error("api usage check failed", "error", err)
 			} else {

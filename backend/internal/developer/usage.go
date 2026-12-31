@@ -67,6 +67,7 @@ type UsageReportResponse struct {
 type UsageRepository interface {
 	InsertLog(ctx context.Context, log APIUsageLog) error
 	CountKeyRequestsSince(ctx context.Context, keyID string, since time.Time) (int, error)
+	CountUserRequestsSince(ctx context.Context, userID string, since time.Time) (int, error)
 	GetSummary(ctx context.Context, userID string, keyID string) (UsageSummary, error)
 	GetTrends(ctx context.Context, userID string, keyID string, days int) ([]UsageTrendPoint, error)
 	GetPerKeyBreakdown(ctx context.Context, userID string) ([]KeyUsageBreakdown, error)
@@ -104,6 +105,18 @@ func (r *PostgresUsageRepository) CountKeyRequestsSince(ctx context.Context, key
 	`, keyID, since.UTC()).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count key requests since: %w", err)
+	}
+	return count, nil
+}
+
+func (r *PostgresUsageRepository) CountUserRequestsSince(ctx context.Context, userID string, since time.Time) (int, error) {
+	var count int
+	err := r.pool.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM api_usage_logs
+		WHERE user_id = $1 AND requested_at >= $2
+	`, userID, since.UTC()).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count user requests since: %w", err)
 	}
 	return count, nil
 }
@@ -292,6 +305,26 @@ func NewSlidingWindowLimiter() *SlidingWindowLimiter {
 	}
 }
 
+func (l *SlidingWindowLimiter) pruneLocked(bucket string, cutoff time.Time) []time.Time {
+	hits := l.windows[bucket]
+	kept := hits[:0]
+	for _, ts := range hits {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	l.windows[bucket] = kept
+	return kept
+}
+
+func retryAfterSeconds(oldest time.Time, now time.Time) int {
+	wait := int(oldest.Add(time.Minute).Sub(now).Seconds()) + 1
+	if wait < 1 {
+		return 1
+	}
+	return wait
+}
+
 // Allow records a hit if under limit within the trailing 60-second window.
 func (l *SlidingWindowLimiter) Allow(keyID string, limit int, now time.Time) (allowed bool, retryAfterSec int) {
 	if limit <= 0 {
@@ -302,26 +335,42 @@ func (l *SlidingWindowLimiter) Allow(keyID string, limit int, now time.Time) (al
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	hits := l.windows[keyID]
-	kept := hits[:0]
-	for _, ts := range hits {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
-		}
-	}
-
+	kept := l.pruneLocked(keyID, cutoff)
 	if len(kept) >= limit {
-		l.windows[keyID] = kept
-		wait := int(kept[0].Add(time.Minute).Sub(now).Seconds()) + 1
-		if wait < 1 {
-			wait = 1
-		}
-		return false, wait
+		return false, retryAfterSeconds(kept[0], now)
 	}
 
-	kept = append(kept, now)
-	l.windows[keyID] = kept
+	l.windows[keyID] = append(kept, now)
 	return true, 0
+}
+
+// AllowPair checks and records a hit across both a per-key bucket and an aggregate per-user bucket atomically.
+// If either limit is exceeded, neither bucket consumes a slot.
+func (l *SlidingWindowLimiter) AllowPair(keyBucket string, keyLimit int, userBucket string, userLimit int, now time.Time) (allowed bool, scope string, retryAfterSec int) {
+	if keyLimit <= 0 {
+		keyLimit = DefaultRateLimitMin
+	}
+	if userLimit <= 0 {
+		userLimit = DefaultRateLimitMin
+	}
+	cutoff := now.Add(-1 * time.Minute)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	keyHits := l.pruneLocked(keyBucket, cutoff)
+	if len(keyHits) >= keyLimit {
+		return false, "key", retryAfterSeconds(keyHits[0], now)
+	}
+
+	userHits := l.pruneLocked(userBucket, cutoff)
+	if len(userHits) >= userLimit {
+		return false, "user", retryAfterSeconds(userHits[0], now)
+	}
+
+	l.windows[keyBucket] = append(keyHits, now)
+	l.windows[userBucket] = append(userHits, now)
+	return true, "", 0
 }
 
 type UsageService struct {
@@ -340,25 +389,50 @@ func NewUsageService(repo UsageRepository, keyRepo APIKeyRepository, logger *slo
 	}
 }
 
-func (s *UsageService) CheckLimit(ctx context.Context, key APIKey) (bool, int, int, string, error) {
+func (s *UsageService) CheckLimit(ctx context.Context, key APIKey, ownerRole auth.Role) (bool, int, int, string, error) {
 	now := time.Now().UTC()
 	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	userMaxRate, userMaxDaily := APIKeyLimitsForRole(ownerRole)
 
-	usedToday, err := s.repo.CountKeyRequestsSince(ctx, key.ID, startOfDay)
+	usedKeyToday, err := s.repo.CountKeyRequestsSince(ctx, key.ID, startOfDay)
 	if err != nil {
 		return true, 0, key.DailyQuota, "", err
 	}
-	remaining := key.DailyQuota - usedToday
-	if remaining <= 0 {
-		retrySec := int(startOfDay.Add(24 * time.Hour).Sub(now).Seconds())
-		if retrySec < 1 {
-			retrySec = 60
-		}
-		return false, retrySec, 0, fmt.Sprintf("Kuota harian API key tercapai (%d/%d request).", usedToday, key.DailyQuota), nil
+	usedUserToday, err := s.repo.CountUserRequestsSince(ctx, key.UserID, startOfDay)
+	if err != nil {
+		return true, 0, key.DailyQuota, "", err
 	}
 
-	if allowed, retryAfter := s.limiter.Allow(key.ID, key.RateLimitPerMin, now); !allowed {
-		return false, retryAfter, remaining, fmt.Sprintf("Rate limit tercapai (%d request/menit). Coba lagi dalam %d detik.", key.RateLimitPerMin, retryAfter), nil
+	keyRemaining := key.DailyQuota - usedKeyToday
+	userRemaining := userMaxDaily - usedUserToday
+	remaining := keyRemaining
+	if userRemaining < remaining {
+		remaining = userRemaining
+	}
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	retryEndOfDay := int(startOfDay.Add(24 * time.Hour).Sub(now).Seconds())
+	if retryEndOfDay < 1 {
+		retryEndOfDay = 60
+	}
+	if keyRemaining <= 0 {
+		return false, retryEndOfDay, 0, fmt.Sprintf("Kuota harian API key tercapai (%d/%d request).", usedKeyToday, key.DailyQuota), nil
+	}
+	if userRemaining <= 0 {
+		return false, retryEndOfDay, 0, fmt.Sprintf("Kuota harian agregat akun tercapai (%d/%d request di semua API key).", usedUserToday, userMaxDaily), nil
+	}
+
+	effectiveKeyRate := key.RateLimitPerMin
+	if effectiveKeyRate > userMaxRate {
+		effectiveKeyRate = userMaxRate
+	}
+	if allowed, limitScope, retryAfter := s.limiter.AllowPair("key:"+key.ID, effectiveKeyRate, "user:"+key.UserID, userMaxRate, now); !allowed {
+		if limitScope == "user" {
+			return false, retryAfter, remaining, fmt.Sprintf("Rate limit agregat akun tercapai (%d request/menit di semua API key). Coba lagi dalam %d detik.", userMaxRate, retryAfter), nil
+		}
+		return false, retryAfter, remaining, fmt.Sprintf("Rate limit tercapai (%d request/menit). Coba lagi dalam %d detik.", effectiveKeyRate, retryAfter), nil
 	}
 	return true, 0, remaining - 1, "", nil
 }

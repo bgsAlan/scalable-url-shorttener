@@ -103,7 +103,7 @@ func TestAPIKeyLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	// Generate key
-	resp, err := svc.Generate(ctx, "user-1", CreateAPIKeyRequest{
+	resp, err := svc.Generate(ctx, "user-1", auth.RoleUser, CreateAPIKeyRequest{
 		Name:   "CI Integration",
 		Scopes: []string{ScopeLinksRead, ScopeLinksWrite},
 	})
@@ -143,5 +143,61 @@ func TestAPIKeyLifecycle(t *testing.T) {
 	// Revoked key fails authentication
 	if _, err := svc.AuthenticateKey(ctx, resp.RawKey); err != ErrAPIKeyRevoked {
 		t.Fatalf("expected ErrAPIKeyRevoked, got %v", err)
+	}
+}
+
+func TestAPIKeyRoleLimitCaps(t *testing.T) {
+	repo := newMemAPIKeyRepo()
+	svc := NewAPIKeyService(repo)
+	ctx := context.Background()
+
+	// Regular user can lower limit for staging/testing keys.
+	resp, err := svc.Generate(ctx, "user-1", auth.RoleUser, CreateAPIKeyRequest{
+		Name:            "Staging Key",
+		RateLimitPerMin: 15,
+		DailyQuota:      200,
+	})
+	if err != nil {
+		t.Fatalf("expected user lower limit to succeed, got %v", err)
+	}
+	if resp.APIKey.RateLimitPerMin != 15 || resp.APIKey.DailyQuota != 200 {
+		t.Fatalf("unexpected limits: %d / %d", resp.APIKey.RateLimitPerMin, resp.APIKey.DailyQuota)
+	}
+
+	// Regular user cannot exceed DefaultRateLimitMin.
+	if _, err := svc.Generate(ctx, "user-1", auth.RoleUser, CreateAPIKeyRequest{
+		Name:            "Too Fast",
+		RateLimitPerMin: DefaultRateLimitMin + 1,
+	}); err == nil {
+		t.Fatal("expected user rate limit above ceiling to fail")
+	}
+
+	// Regular user cannot exceed DefaultDailyQuota.
+	if _, err := svc.Generate(ctx, "user-1", auth.RoleUser, CreateAPIKeyRequest{
+		Name:       "Too Big",
+		DailyQuota: DefaultDailyQuota + 1,
+	}); err == nil {
+		t.Fatal("expected user daily quota above ceiling to fail")
+	}
+
+	// Admin can set limits above regular user ceiling (within MaxRateLimitMin / MaxDailyQuota).
+	adminResp, err := svc.Generate(ctx, "admin-1", auth.RoleAdmin, CreateAPIKeyRequest{
+		Name:            "Admin High Throughput",
+		RateLimitPerMin: 500,
+		DailyQuota:      50000,
+	})
+	if err != nil {
+		t.Fatalf("expected admin higher limit to succeed, got %v", err)
+	}
+	if adminResp.APIKey.RateLimitPerMin != 500 || adminResp.APIKey.DailyQuota != 50000 {
+		t.Fatalf("unexpected admin limits: %d / %d", adminResp.APIKey.RateLimitPerMin, adminResp.APIKey.DailyQuota)
+	}
+
+	// Even admin cannot exceed global hard max.
+	if _, err := svc.Generate(ctx, "admin-1", auth.RoleAdmin, CreateAPIKeyRequest{
+		Name:            "Over Max",
+		RateLimitPerMin: MaxRateLimitMin + 1,
+	}); err == nil {
+		t.Fatal("expected admin rate limit above global max to fail")
 	}
 }

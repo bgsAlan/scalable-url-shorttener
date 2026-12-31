@@ -47,6 +47,8 @@ const emit = defineEmits<{
 }>()
 
 const isAdmin = computed(() => props.currentUser.role === 'admin')
+const maxRateLimitPerMin = computed(() => (isAdmin.value ? 10000 : 60))
+const maxDailyQuota = computed(() => (isAdmin.value ? 1000000 : 5000))
 const subTab = ref<DevSubTab>('keys')
 
 // API Keys state
@@ -405,11 +407,13 @@ onBeforeUnmount(() => {
                     </div>
                     <div>
                         <label class="form-label">Rate Limit / Menit</label>
-                        <input v-model.number="keyForm.rateLimitPerMin" type="number" min="1" max="10000" class="form-input py-2 text-xs font-mono" />
+                        <input v-model.number="keyForm.rateLimitPerMin" type="number" min="1" :max="maxRateLimitPerMin" class="form-input py-2 text-xs font-mono" />
+                        <p class="mt-1 text-[10px] text-slate-400">Maks. {{ maxRateLimitPerMin.toLocaleString('id-ID') }}/mnt{{ isAdmin ? ' (admin)' : ' · agregat akun' }}</p>
                     </div>
                     <div>
                         <label class="form-label">Kuota Harian</label>
-                        <input v-model.number="keyForm.dailyQuota" type="number" min="1" max="1000000" class="form-input py-2 text-xs font-mono" />
+                        <input v-model.number="keyForm.dailyQuota" type="number" min="1" :max="maxDailyQuota" class="form-input py-2 text-xs font-mono" />
+                        <p class="mt-1 text-[10px] text-slate-400">Maks. {{ maxDailyQuota.toLocaleString('id-ID') }}/hr{{ isAdmin ? ' (admin)' : ' · agregat akun' }}</p>
                     </div>
                     <div>
                         <label class="form-label">Kedaluwarsa (Opsional)</label>

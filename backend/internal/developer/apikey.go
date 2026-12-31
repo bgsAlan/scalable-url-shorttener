@@ -137,6 +137,13 @@ func normalizeScopes(raw []string) ([]string, error) {
 	return out, nil
 }
 
+func APIKeyLimitsForRole(role auth.Role) (maxRateLimitMin int, maxDailyQuota int) {
+	if role == auth.RoleAdmin {
+		return MaxRateLimitMin, MaxDailyQuota
+	}
+	return DefaultRateLimitMin, DefaultDailyQuota
+}
+
 type APIKeyService struct {
 	repo APIKeyRepository
 }
@@ -145,7 +152,7 @@ func NewAPIKeyService(repo APIKeyRepository) *APIKeyService {
 	return &APIKeyService{repo: repo}
 }
 
-func (s *APIKeyService) Generate(ctx context.Context, userID string, req CreateAPIKeyRequest) (CreateAPIKeyResponse, error) {
+func (s *APIKeyService) Generate(ctx context.Context, userID string, actorRole auth.Role, req CreateAPIKeyRequest) (CreateAPIKeyResponse, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return CreateAPIKeyResponse{}, &auth.ValidationError{
@@ -168,13 +175,19 @@ func (s *APIKeyService) Generate(ctx context.Context, userID string, req CreateA
 		}
 	}
 
+	maxRateLimit, maxDailyQuota := APIKeyLimitsForRole(actorRole)
+
 	rateLimit := req.RateLimitPerMin
 	if rateLimit == 0 {
 		rateLimit = DefaultRateLimitMin
 	}
-	if rateLimit < 1 || rateLimit > MaxRateLimitMin {
+	if rateLimit < 1 || rateLimit > maxRateLimit {
+		msg := fmt.Sprintf("Rate limit per menit harus antara 1 hingga %d.", maxRateLimit)
+		if actorRole != auth.RoleAdmin {
+			msg = fmt.Sprintf("Rate limit per menit untuk akun Anda antara 1 hingga %d (hubungi admin untuk batas lebih tinggi).", maxRateLimit)
+		}
 		return CreateAPIKeyResponse{}, &auth.ValidationError{
-			Message: fmt.Sprintf("Rate limit per menit harus antara 1 hingga %d.", MaxRateLimitMin),
+			Message: msg,
 			Fields:  map[string]string{"rateLimitPerMin": "Nilai tidak valid."},
 		}
 	}
@@ -183,9 +196,13 @@ func (s *APIKeyService) Generate(ctx context.Context, userID string, req CreateA
 	if dailyQuota == 0 {
 		dailyQuota = DefaultDailyQuota
 	}
-	if dailyQuota < 1 || dailyQuota > MaxDailyQuota {
+	if dailyQuota < 1 || dailyQuota > maxDailyQuota {
+		msg := fmt.Sprintf("Kuota harian harus antara 1 hingga %d.", maxDailyQuota)
+		if actorRole != auth.RoleAdmin {
+			msg = fmt.Sprintf("Kuota harian untuk akun Anda antara 1 hingga %d (hubungi admin untuk batas lebih tinggi).", maxDailyQuota)
+		}
 		return CreateAPIKeyResponse{}, &auth.ValidationError{
-			Message: fmt.Sprintf("Kuota harian harus antara 1 hingga %d.", MaxDailyQuota),
+			Message: msg,
 			Fields:  map[string]string{"dailyQuota": "Nilai tidak valid."},
 		}
 	}
@@ -321,7 +338,8 @@ func (h *APIKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	resp, err := h.service.Generate(r.Context(), actorID, req)
+	actorRole := auth.UserRoleFromContext(r.Context())
+	resp, err := h.service.Generate(r.Context(), actorID, actorRole, req)
 	if err != nil {
 		h.writeError(w, err)
 		return

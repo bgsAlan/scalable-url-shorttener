@@ -2,11 +2,12 @@ package developer
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	"log/slog"
+	"scalable-url-shortener/backend/internal/auth"
 )
 
 func TestExtractAPIKey(t *testing.T) {
@@ -32,7 +33,7 @@ func TestExtractAPIKey(t *testing.T) {
 func TestRequireAPIKeyMiddleware(t *testing.T) {
 	repo := newMemAPIKeyRepo()
 	keySvc := NewAPIKeyService(repo)
-	created, err := keySvc.Generate(context.Background(), "u1", CreateAPIKeyRequest{
+	created, err := keySvc.Generate(context.Background(), "u1", auth.RoleUser, CreateAPIKeyRequest{
 		Name:   "Read Only",
 		Scopes: []string{ScopeLinksRead},
 	})

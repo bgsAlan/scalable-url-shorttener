@@ -294,14 +294,19 @@ scalable-url-shorttener/
 
 ## Screenshots
 
-No UI screenshots are committed yet. After starting the stack with Docker Compose, capture these views into `docs/screenshots/` and embed them here:
+All screenshots below were captured from a clean local Docker Compose stack running sample demo data.
 
-- Guest landing and shortener (`http://localhost:5173`)
-- Authenticated link management dashboard
-- Analytics overview and live SSE feed
-- Developer API keys and webhook deliveries
-- Admin console and observability panels
-- Grafana API Overview dashboard (`http://localhost:3000`)
+| Guest Landing and Shortener | Link Management Dashboard |
+| --- | --- |
+| ![Ringkas guest landing and URL shortener](docs/screenshots/landing.png) | ![Ringkas authenticated link management dashboard](docs/screenshots/links.png) |
+
+| Analytics and Live SSE Feed | Developer API Keys |
+| --- | --- |
+| ![Ringkas analytics overview and traffic breakdown](docs/screenshots/analytics.png) | ![Ringkas developer API keys panel with masked prefixes](docs/screenshots/developer.png) |
+
+| Admin Console and Runtime Health | Grafana API Overview |
+| --- | --- |
+| ![Ringkas admin console showing system overview and health monitoring](docs/screenshots/admin.png) | ![Grafana Ringkas API Overview dashboard](docs/screenshots/grafana.png) |
 
 ## Documentation
 

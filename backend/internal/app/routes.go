@@ -168,7 +168,12 @@ func NewRouter(c *Container) http.Handler {
 	c.registerPublicAPIRoutes(mux)
 	c.registerAdminRoutes(mux)
 
-	var root http.Handler = mux
+	return NewRouterWithHandler(c, mux)
+}
+
+// NewRouterWithHandler wraps an arbitrary handler with the exact production middleware stack.
+func NewRouterWithHandler(c *Container, handler http.Handler) http.Handler {
+	root := handler
 	root = httpx.CORS(c.Config.CORSAllowedOrigins)(root)
 	root = httpx.SecurityHeaders(c.Config.AppEnv == "production")(root)
 	root = instanceHeader(c.Config.InstanceID)(root)

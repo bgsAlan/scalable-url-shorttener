@@ -156,11 +156,25 @@ func NewRouter(c *Container) http.Handler {
 
 	return httpx.Recover(c.Logger)(
 		httpx.RequestLogger(c.Logger)(
-			httpx.SecurityHeaders(c.Config.AppEnv == "production")(
-				httpx.CORS(c.Config.CORSAllowedOrigins)(mux),
+			instanceHeader(c.Config.InstanceID)(
+				httpx.SecurityHeaders(c.Config.AppEnv == "production")(
+					httpx.CORS(c.Config.CORSAllowedOrigins)(mux),
+				),
 			),
 		),
 	)
+}
+
+func instanceHeader(instanceID string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if instanceID == "" {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Instance-Id", instanceID)
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func (c *Container) limitIP(scope string, limit int, window time.Duration, h http.Handler) http.Handler {

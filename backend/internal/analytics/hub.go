@@ -1,6 +1,8 @@
 package analytics
 
 import (
+	"context"
+	"encoding/json"
 	"sync"
 )
 
@@ -11,16 +13,30 @@ type subscriber struct {
 	ch         chan ClickEvent
 }
 
+// EventBroadcaster propagates click events across multiple API replicas (e.g. via Redis Pub/Sub).
+type EventBroadcaster interface {
+	Publish(ctx context.Context, payload []byte)
+}
+
 // Hub fans out newly recorded click events to connected SSE clients without blocking redirects.
+// When a cross-instance broadcaster is attached, Publish relays events through it so every replica streams live updates.
 type Hub struct {
 	mu          sync.RWMutex
 	subscribers map[*subscriber]struct{}
+	broadcaster EventBroadcaster
 }
 
 func NewHub() *Hub {
 	return &Hub{
 		subscribers: make(map[*subscriber]struct{}),
 	}
+}
+
+// SetBroadcaster enables multi-instance SSE fan-out via an external pub/sub channel.
+func (h *Hub) SetBroadcaster(b EventBroadcaster) {
+	h.mu.Lock()
+	h.broadcaster = b
+	h.mu.Unlock()
 }
 
 func (h *Hub) Subscribe(userID string, scopeAll bool, shortURLID string) (<-chan ClickEvent, func()) {
@@ -45,7 +61,23 @@ func (h *Hub) Subscribe(userID string, scopeAll bool, shortURLID string) (<-chan
 	return sub.ch, cancel
 }
 
+// Publish dispatches an event to remote replicas when a broadcaster is configured, or locally otherwise.
 func (h *Hub) Publish(event ClickEvent) {
+	h.mu.RLock()
+	b := h.broadcaster
+	h.mu.RUnlock()
+
+	if b != nil {
+		if payload, err := json.Marshal(event); err == nil {
+			b.Publish(context.Background(), payload)
+			return
+		}
+	}
+	h.PublishLocal(event)
+}
+
+// PublishLocal fans out an event strictly to SSE clients connected to this process.
+func (h *Hub) PublishLocal(event ClickEvent) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 

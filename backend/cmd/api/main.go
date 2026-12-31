@@ -15,6 +15,7 @@ import (
 	"scalable-url-shortener/backend/internal/cache"
 	"scalable-url-shortener/backend/internal/config"
 	"scalable-url-shortener/backend/internal/database"
+	"scalable-url-shortener/backend/internal/queue"
 	"scalable-url-shortener/backend/migrations"
 )
 
@@ -51,6 +52,7 @@ func main() {
 	}
 
 	var cacheStore cache.Store
+	var pubSub *cache.RedisPubSub
 	if cfg.RedisURL != "" {
 		redisClient, err := cache.NewRedisClient(ctx, cfg.RedisURL)
 		if err != nil {
@@ -58,13 +60,22 @@ func main() {
 		} else {
 			defer func() { _ = redisClient.Close() }()
 			cacheStore = cache.NewRedisStore(redisClient, logger)
-			logger.Info("redis cache connected", "ttl", cfg.RedisCacheTTL.String())
+			pubSub = cache.NewRedisPubSub(redisClient, logger)
+			logger.Info("redis cache and pubsub connected", "ttl", cfg.RedisCacheTTL.String())
 		}
 	}
 
+	workerPool := queue.NewPool("background", cfg.WorkerCount, cfg.WorkerQueueSize, 10*time.Second, logger)
+	workerPool.Start()
+	logger.Info("background worker pool started", "workers", cfg.WorkerCount, "capacity", cfg.WorkerQueueSize)
+
 	analytics.StartRollupWorker(ctx, pool, 5*time.Minute, logger)
 
-	container, err := app.NewContainer(ctx, cfg, pool, logger, cacheStore)
+	container, err := app.NewContainer(ctx, cfg, pool, logger, app.RuntimeDeps{
+		Cache:   cacheStore,
+		PubSub:  pubSub,
+		Workers: workerPool,
+	})
 	if err != nil {
 		logger.Error("failed to wire application dependencies", "error", err)
 		os.Exit(1)
@@ -96,5 +107,8 @@ func main() {
 		logger.Error("server shutdown failed", "error", err)
 		os.Exit(1)
 	}
-	logger.Info("server stopped")
+	if err := workerPool.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("worker pool shutdown timed out", "error", err)
+	}
+	logger.Info("server stopped", "queue_stats", workerPool.Stats())
 }

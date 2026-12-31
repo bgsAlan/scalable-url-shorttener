@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -19,17 +20,34 @@ import (
 	"scalable-url-shortener/backend/internal/domain"
 	"scalable-url-shortener/backend/internal/httpx"
 	"scalable-url-shortener/backend/internal/profile"
+	"scalable-url-shortener/backend/internal/queue"
 	"scalable-url-shortener/backend/internal/shortener"
 )
 
 // DBPinger abstracts database readiness checks for the HTTP health contract.
 type DBPinger func(ctx context.Context) error
 
+type redisEventBroadcaster struct {
+	pubsub *cache.RedisPubSub
+}
+
+func (b redisEventBroadcaster) Publish(ctx context.Context, payload []byte) {
+	b.pubsub.Publish(ctx, cache.AnalyticsEventChannel, payload)
+}
+
+// RuntimeDeps carries optional horizontal-scaling dependencies wired by cmd/api.
+type RuntimeDeps struct {
+	Cache   cache.Store
+	PubSub  *cache.RedisPubSub
+	Workers *queue.Pool
+}
+
 // Container is the single Dependency Injection composition root for the modular monolith.
 type Container struct {
-	Config config.Config
-	Logger *slog.Logger
-	PingDB DBPinger
+	Config  config.Config
+	Logger  *slog.Logger
+	PingDB  DBPinger
+	Workers *queue.Pool
 
 	// Auth middleware chains & IP rate limiter
 	RequireAuth  func(http.Handler) http.Handler
@@ -55,12 +73,13 @@ type Container struct {
 }
 
 // NewContainer wires all repositories, services, cross-module adapters, and HTTP handlers.
-// cacheStore is optional; pass nil to run cleanly without Redis caching (fail-open).
-func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger, cacheStore ...cache.Store) (*Container, error) {
-	var redisStore cache.Store
-	if len(cacheStore) > 0 {
-		redisStore = cacheStore[0]
+// Optional runtime dependencies enable Redis caching, cross-replica SSE pub/sub, and bounded background workers.
+func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, logger *slog.Logger, deps ...RuntimeDeps) (*Container, error) {
+	var rt RuntimeDeps
+	if len(deps) > 0 {
+		rt = deps[0]
 	}
+	redisStore := rt.Cache
 	cookieMaxAge := int(cfg.JWTExpiresIn.Seconds())
 	selfHosts := collectSelfHosts(cfg)
 
@@ -117,10 +136,24 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 	if redisStore != nil {
 		shortenerService.SetRedirectCache(redisStore, cfg.RedisCacheTTL, cache.ShortURLKey)
 	}
+	if rt.Workers != nil {
+		shortenerService.SetBackgroundDispatcher(func(name string, run func(context.Context)) bool {
+			return rt.Workers.Enqueue(queue.Job{Name: name, Run: run})
+		})
+	}
 
 	// 5. Analytics module
 	analyticsRepo := analytics.NewPostgresRepository(pool)
 	analyticsHub := analytics.NewHub()
+	if rt.PubSub != nil {
+		analyticsHub.SetBroadcaster(redisEventBroadcaster{pubsub: rt.PubSub})
+		rt.PubSub.Subscribe(ctx, cache.AnalyticsEventChannel, func(payload []byte) {
+			var ev analytics.ClickEvent
+			if err := json.Unmarshal(payload, &ev); err == nil {
+				analyticsHub.PublishLocal(ev)
+			}
+		})
+	}
 	analyticsService := analytics.NewService(analyticsRepo, analyticsHub)
 	hashSalt := cfg.AnalyticsHashSalt
 	if hashSalt == "" {
@@ -192,6 +225,7 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 		Config:           cfg,
 		Logger:           logger,
 		PingDB:           pingDB,
+		Workers:          rt.Workers,
 		RequireAuth:      auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleUser, auth.RoleAdmin),
 		OptionalAuth:     auth.OptionalAuth(tokenManager, cfg.CookieName, accessService.ResolveRole),
 		RequireAdmin:     auth.RequireRole(tokenManager, cfg.CookieName, accessService.ResolveRole, auth.RoleAdmin),

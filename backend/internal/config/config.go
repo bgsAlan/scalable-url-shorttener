@@ -23,6 +23,9 @@ type Config struct {
 	RedisCacheTTL       time.Duration
 	AnalyticsHashSalt   string
 	BlockedDomains      []string
+	InstanceID          string
+	WorkerCount         int
+	WorkerQueueSize     int
 	CookieName          string
 	CookieSecure        bool
 	CORSAllowedOrigins  []string
@@ -85,6 +88,21 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	workerCount, err := parseInt32Env("WORKER_COUNT", 4)
+	if err != nil {
+		return Config{}, err
+	}
+	workerQueueSize, err := parseInt32Env("WORKER_QUEUE_SIZE", 1024)
+	if err != nil {
+		return Config{}, err
+	}
+	instanceID := getEnv("INSTANCE_ID", "")
+	if instanceID == "" {
+		if host, hErr := os.Hostname(); hErr == nil {
+			instanceID = host
+		}
+	}
+
 	port := getEnv("PORT", "8080")
 	cfg := Config{
 		AppEnv:              appEnv,
@@ -97,6 +115,9 @@ func Load() (Config, error) {
 		RefreshTokenTTL:     refreshTTL,
 		AnalyticsHashSalt:   strings.TrimSpace(os.Getenv("ANALYTICS_HASH_SALT")),
 		BlockedDomains:      parseLowerCSVEnv("BLOCKED_DOMAINS"),
+		InstanceID:          instanceID,
+		WorkerCount:         int(workerCount),
+		WorkerQueueSize:     int(workerQueueSize),
 		CookieName:          "access_token",
 		CookieSecure:        cookieSecure,
 		CORSAllowedOrigins:  parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:5173"}),

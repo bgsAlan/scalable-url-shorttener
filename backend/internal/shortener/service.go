@@ -89,6 +89,25 @@ type Service struct {
 	cache           RedirectCache
 	cacheTTL        time.Duration
 	cacheKey        func(domainHost, code string) string
+	enqueueBg       func(name string, fn func(context.Context)) bool
+}
+
+// SetBackgroundDispatcher routes async redirect tasks (click recording / counter increments)
+// through a bounded worker pool instead of spawning unbounded goroutines.
+func (s *Service) SetBackgroundDispatcher(fn func(name string, run func(context.Context)) bool) {
+	s.enqueueBg = fn
+}
+
+func (s *Service) dispatchBackground(name string, run func(context.Context)) {
+	if s.enqueueBg != nil {
+		s.enqueueBg(name, run)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		run(ctx)
+	}()
 }
 
 // SetRedirectCache enables fail-open Redis cache-aside for redirect lookups and mutation invalidation.
@@ -148,11 +167,9 @@ func (s *Service) RecordClickAsync(meta ClickMeta) {
 	if meta.ClickedAt.IsZero() {
 		meta.ClickedAt = time.Now().UTC()
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
+	s.dispatchBackground("record_click", func(ctx context.Context) {
 		s.clickRecorder.RecordClick(ctx, meta)
-	}()
+	})
 }
 
 func (s *Service) SetPublicBaseURL(raw string) {
@@ -1809,11 +1826,9 @@ func (s *Service) ResolveForRedirectWithHost(ctx context.Context, code string, h
 				if cached.RedirectCode == 0 {
 					cached.RedirectCode = DefaultRedirectCode
 				}
-				go func(cCode string, cDomainID string) {
-					bg, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					defer cancel()
-					_, _ = s.repo.ResolveAndIncrementClicksInDomain(bg, cCode, cDomainID)
-				}(cached.Code, domainID)
+				s.dispatchBackground("increment_clicks", func(bg context.Context) {
+					_, _ = s.repo.ResolveAndIncrementClicksInDomain(bg, cached.Code, domainID)
+				})
 				return cached, nil
 			}
 		}

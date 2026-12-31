@@ -54,24 +54,7 @@ func (h *Handler) Quota(w http.ResponseWriter, r *http.Request) {
 }
 
 func clientIPFromRequest(r *http.Request) string {
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		return cf
-	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if trimmed := strings.TrimSpace(first); trimmed != "" {
-			return trimmed
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	remote := strings.TrimSpace(r.RemoteAddr)
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		return remote
-	}
-	return strings.TrimSpace(host)
+	return httpx.ClientIP(r)
 }
 
 func firstNonEmptyHeader(r *http.Request, names ...string) string {

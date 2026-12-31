@@ -82,3 +82,55 @@ func TestSecurityMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestIPResolutionAndMetricsProtection(t *testing.T) {
+	// 1. Default (untrusted proxy): ignore spoofed forwarding headers
+	httpx.SetTrustProxyHeaders(false)
+	spoofReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	spoofReq.RemoteAddr = "198.51.100.99:5555"
+	spoofReq.Header.Set("CF-Connecting-IP", "1.1.1.1")
+	spoofReq.Header.Set("X-Forwarded-For", "2.2.2.2, 3.3.3.3")
+	if got := httpx.ClientIP(spoofReq); got != "198.51.100.99" {
+		t.Fatalf("expected direct peer IP when proxy headers untrusted, got %q", got)
+	}
+
+	// 2. Trusted proxy: prefer rightmost X-Forwarded-For entry over spoofed leftmost
+	httpx.SetTrustProxyHeaders(true)
+	defer httpx.SetTrustProxyHeaders(false)
+	xffReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	xffReq.RemoteAddr = "10.0.0.5:8080"
+	xffReq.Header.Set("X-Forwarded-For", "6.6.6.6, 203.0.113.42")
+	if got := httpx.ClientIP(xffReq); got != "203.0.113.42" {
+		t.Fatalf("expected rightmost X-Forwarded-For IP, got %q", got)
+	}
+
+	// 3. /metrics blocked for public peer IPs in production without token
+	cProd := newTestRouterContainer("production", nil)
+	mux := http.NewServeMux()
+	cProd.registerSystemRoutes(mux)
+	pubReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	pubReq.RemoteAddr = "198.51.100.99:1234"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, pubReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for public /metrics in prod, got %d", rec.Code)
+	}
+
+	// 4. /metrics enforces Bearer token when METRICS_TOKEN is configured
+	cProd.Config.MetricsToken = "metrics-secret-token"
+	noTok := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	noTok.RemoteAddr = "127.0.0.1:1234"
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, noTok)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without metrics token, got %d", rec.Code)
+	}
+	okTok := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	okTok.RemoteAddr = "127.0.0.1:1234"
+	okTok.Header.Set("Authorization", "Bearer metrics-secret-token")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, okTok)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid metrics token, got %d", rec.Code)
+	}
+}

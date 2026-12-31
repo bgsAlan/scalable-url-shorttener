@@ -1,8 +1,11 @@
 package app
 
 import (
+	"crypto/subtle"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"scalable-url-shortener/backend/internal/developer"
@@ -261,15 +264,39 @@ func (c *Container) readyHandler(w http.ResponseWriter, r *http.Request) {
 		overall = "not_ready"
 		status = http.StatusServiceUnavailable
 	}
+	instanceID := c.Config.InstanceID
+	if c.Config.AppEnv == "production" {
+		instanceID = ""
+	}
 	httpx.WriteJSON(w, status, ReadinessResponse{
 		Status:     overall,
 		Database:   dbStatus,
 		Cache:      cacheStatus,
-		InstanceID: c.Config.InstanceID,
+		InstanceID: instanceID,
 	})
 }
 
-func (c *Container) metricsHandler(w http.ResponseWriter, _ *http.Request) {
+func (c *Container) metricsHandler(w http.ResponseWriter, r *http.Request) {
+	if token := strings.TrimSpace(c.Config.MetricsToken); token != "" {
+		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+		const prefix = "Bearer "
+		if len(authHeader) <= len(prefix) || !strings.EqualFold(authHeader[:len(prefix)], prefix) {
+			httpx.WriteError(w, http.StatusUnauthorized, "Metrics token diperlukan.")
+			return
+		}
+		provided := strings.TrimSpace(authHeader[len(prefix):])
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
+			httpx.WriteError(w, http.StatusForbidden, "Metrics token tidak valid.")
+			return
+		}
+	} else if c.Config.AppEnv == "production" {
+		peerIP := net.ParseIP(httpx.RemotePeerIP(r))
+		if peerIP == nil || (!peerIP.IsLoopback() && !peerIP.IsPrivate()) {
+			httpx.WriteError(w, http.StatusForbidden, "Akses metrics hanya diizinkan dari jaringan internal.")
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	if c.Metrics == nil {
 		w.WriteHeader(http.StatusOK)

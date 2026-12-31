@@ -391,15 +391,21 @@ func normalizeWebhookEvents(events []string) ([]string, error) {
 }
 
 type WebhookService struct {
-	repo   WebhookRepository
-	dlq    reliability.DeadLetterStore
-	client *http.Client
-	logger *slog.Logger
+	repo      WebhookRepository
+	dlq       reliability.DeadLetterStore
+	enqueueBg func(name string, run func(context.Context)) bool
+	client    *http.Client
+	logger    *slog.Logger
 }
 
 // SetDeadLetterStore enables persisting exhausted webhook deliveries for inspection and replay.
 func (s *WebhookService) SetDeadLetterStore(store reliability.DeadLetterStore) {
 	s.dlq = store
+}
+
+// SetBackgroundDispatcher routes outbound webhook fan-out & retries through a bounded worker pool.
+func (s *WebhookService) SetBackgroundDispatcher(fn func(name string, run func(context.Context)) bool) {
+	s.enqueueBg = fn
 }
 
 func NewWebhookService(repo WebhookRepository, logger *slog.Logger) *WebhookService {
@@ -525,14 +531,12 @@ func (s *WebhookService) TestWebhook(ctx context.Context, actorID string, actorR
 	}), nil
 }
 
-// DispatchAsync fans out an event to all active matching webhooks without blocking callers.
+// DispatchAsync fans out an event to all active matching webhooks via the bounded worker pool when configured.
 func (s *WebhookService) DispatchAsync(userID string, eventType string, data map[string]any) {
 	if strings.TrimSpace(userID) == "" || strings.TrimSpace(eventType) == "" {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	run := func(ctx context.Context) {
 		hooks, err := s.repo.ListActiveByUserAndEvent(ctx, userID, eventType)
 		if err != nil || len(hooks) == 0 {
 			return
@@ -540,6 +544,15 @@ func (s *WebhookService) DispatchAsync(userID string, eventType string, data map
 		for _, wh := range hooks {
 			s.deliver(ctx, wh, eventType, data)
 		}
+	}
+	if s.enqueueBg != nil {
+		s.enqueueBg("webhook:"+eventType, run)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		run(ctx)
 	}()
 }
 

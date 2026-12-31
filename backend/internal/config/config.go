@@ -26,6 +26,8 @@ type Config struct {
 	InstanceID          string
 	WorkerCount         int
 	WorkerQueueSize     int
+	TrustProxyHeaders   bool
+	MetricsToken        string
 	CookieName          string
 	CookieSecure        bool
 	CORSAllowedOrigins  []string
@@ -96,6 +98,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	trustProxyHeaders, err := parseBoolEnv("TRUST_PROXY_HEADERS", false)
+	if err != nil {
+		return Config{}, err
+	}
 	instanceID := getEnv("INSTANCE_ID", "")
 	if instanceID == "" {
 		if host, hErr := os.Hostname(); hErr == nil {
@@ -118,6 +124,8 @@ func Load() (Config, error) {
 		InstanceID:          instanceID,
 		WorkerCount:         int(workerCount),
 		WorkerQueueSize:     int(workerQueueSize),
+		TrustProxyHeaders:   trustProxyHeaders,
+		MetricsToken:        strings.TrimSpace(os.Getenv("METRICS_TOKEN")),
 		CookieName:          "access_token",
 		CookieSecure:        cookieSecure,
 		CORSAllowedOrigins:  parseCSVEnv("CORS_ALLOWED_ORIGINS", []string{"http://localhost:5173"}),

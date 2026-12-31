@@ -85,6 +85,7 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 		rt = deps[0]
 	}
 	redisStore := rt.Cache
+	httpx.SetTrustProxyHeaders(cfg.TrustProxyHeaders)
 	cookieMaxAge := int(cfg.JWTExpiresIn.Seconds())
 	selfHosts := collectSelfHosts(cfg)
 
@@ -181,6 +182,11 @@ func NewContainer(ctx context.Context, cfg config.Config, pool *pgxpool.Pool, lo
 	webhookService := developer.NewWebhookService(webhookRepo, logger)
 	dlqStore := reliability.NewPostgresDeadLetterStore(pool)
 	webhookService.SetDeadLetterStore(dlqStore)
+	if rt.Workers != nil {
+		webhookService.SetBackgroundDispatcher(func(name string, run func(context.Context)) bool {
+			return rt.Workers.Enqueue(queue.Job{Name: name, Run: run})
+		})
+	}
 	webhookHandler := developer.NewWebhookHandler(webhookService, logger)
 
 	// 7. Administration module (5.1 - 5.4)

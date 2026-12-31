@@ -7,8 +7,27 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var trustProxyHeaders atomic.Bool
+
+// SetTrustProxyHeaders controls whether ClientIP trusts forwarding headers set by a reverse proxy.
+// Keep false when the API is reachable directly to prevent IP spoofing of rate limits and guest quotas.
+func SetTrustProxyHeaders(trust bool) {
+	trustProxyHeaders.Store(trust)
+}
+
+// RemotePeerIP returns the direct TCP peer IP without consulting spoofable headers.
+func RemotePeerIP(r *http.Request) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return remote
+	}
+	return strings.TrimSpace(host)
+}
 
 // IPRateLimiter enforces per-IP sliding-window rate limits for sensitive and public endpoints.
 type IPRateLimiter struct {
@@ -27,22 +46,27 @@ func NewIPRateLimiter() *IPRateLimiter {
 	}
 }
 
-// ClientIP extracts the caller IP from common proxy headers or RemoteAddr.
+// ClientIP extracts the caller IP. Forwarding headers (X-Real-IP, X-Forwarded-For rightmost hop,
+// CF-Connecting-IP) are only trusted when SetTrustProxyHeaders(true) is explicitly enabled.
 func ClientIP(r *http.Request) string {
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		return cf
-	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if trimmed := strings.TrimSpace(first); trimmed != "" {
-			return trimmed
+	if trustProxyHeaders.Load() {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			return cf
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			// Use the rightmost entry appended by our trusted reverse proxy rather than the spoofable leftmost value.
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if trimmed := strings.TrimSpace(parts[i]); trimmed != "" {
+					return trimmed
+				}
+			}
 		}
 	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return strings.TrimSpace(host)
+	return RemotePeerIP(r)
 }
 
 // Allow records a hit for bucket if within limit inside window.
